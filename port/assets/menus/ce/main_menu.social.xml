@@ -139,6 +139,45 @@
 		<on event="start" run="port social back"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
+	<widget name="main_menu/social/download_screen" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="bitmaps/gradient">
+		<on event="b" back="true"/>
+		<on event="back" back="true"/>
+		<child widget="main_menu/social/download_title"/>
+		<child widget="main_menu/social/download_text"/>
+		<child widget="main_menu/social/download_menu"/>
+	</widget>
+	<widget name="main_menu/social/download_title" type="text" controller="1" left="40" top="40" width="560" height="36" text="DOWNLOAD TAG PROFILE" font="ui\large_ui" color="#FF2896FF">
+	</widget>
+	<widget name="main_menu/social/download_text" type="text" controller="1" left="40" top="84" width="560" height="196" font="ui\small_ui" color="#FFFFFFFF">
+	</widget>
+	<widget name="main_menu/social/download_menu" type="column_list" width="640" height="480" flags="pass_unhandled_to_focused_child up_down_tabs_children">
+		<data input="port rebuild ask update"/>
+		<child widget="main_menu/social/download_keep" x="64" y="290"/>
+		<child widget="main_menu/social/download_delete" x="64" y="322"/>
+		<child widget="main_menu/social/download_start" x="64" y="290"/>
+		<child widget="main_menu/social/download_steam" x="64" y="290"/>
+		<child widget="common_button_cancel" x="510" y="415"/>
+	</widget>
+	<widget name="main_menu/social/download_keep" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" text="KEEP THE MAPS" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
+		<on event="a" run="port rebuild keep"/>
+		<on event="start" run="port rebuild keep"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<widget name="main_menu/social/download_delete" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" text="DELETE THE MAPS AFTER" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
+		<on event="a" run="port rebuild delete"/>
+		<on event="start" run="port rebuild delete"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<widget name="main_menu/social/download_start" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" text="START" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
+		<on event="a" run="port rebuild start"/>
+		<on event="start" run="port rebuild start"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
+	<widget name="main_menu/social/download_steam" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" text="SIGN IN TO STEAM" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
+		<on event="a" run="port rebuild steam"/>
+		<on event="start" run="port rebuild steam"/>
+		<on event="left_mouse" run="mouse emit accept event"/>
+	</widget>
 	<widget name="main_menu/social/social_home" type="text" controller="1" left="316" top="160" width="304" height="110" font="ui\small_ui" color="#FFFFFFFF" text_flags="no_focus_test">
 	</widget>
 	<widget name="main_menu/social/social_home_chat" type="text" controller="1" left="316" top="276" width="304" height="170" font="ui\small_ui" color="#FFFFFFFF" text_flags="no_focus_test">

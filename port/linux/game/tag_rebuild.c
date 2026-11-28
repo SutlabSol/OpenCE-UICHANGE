@@ -2,16 +2,26 @@
 
 #include "cseries.h"
 #include "cseries/errors.h"
+#include "cutscene/cinematics.h"
+#include "interface/interface.h"
+#include "rasterizer/rasterizer.h"
+#include "render/render.h"
+#include "tag_files/tag_files.h"
+#include "text/draw_string.h"
+#include "text/font_group.h"
+#include "text/unicode.h"
 
 #include "custom_edition_cache.h"
 #include "custom_edition_maps.h"
 #include "map_share.h"
 #include "mcc_maps.h"
 #include "tag_injector.h"
+#include "tag_publish.h"
 #include "tag_rebuild.h"
 #include "../src/community_net.h"
 #include "../src/map_archive.h"
 #include "../src/server_json.h"
+#include "../src/steam_downloads.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +46,7 @@ int port_tag_profiles_tag_set_edit(long profile, long tag, char const *key, doub
 int port_tag_profiles_tag_clear_edits(long profile, long tag, char const *prefix);
 int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size);
 int port_tag_profiles_tag_is_stock(long profile, long tag);
+int port_tag_profiles_delete(long profile);
 char const *port_tag_profiles_owner_id(void);
 int port_tag_profiles_identity_adopt(long profile, char const *id, long revision);
 int port_tag_profiles_downloaded_identity(long profile, char const *id, char const *owner, char const *const *authors,
@@ -55,6 +66,42 @@ enum
 	REBUILD_SETTINGS = 9,
 	/* the archive's list waited for this long before its maps are taken as none */
 	REBUILD_ARCHIVE_WAIT_MILLISECONDS = 20000,
+	/* the Workshop items installed for it, to be removed once its tags are out */
+	REBUILD_REMOVALS = 16,
+	/* the checklist's rows: a map or Workshop item each, and MCC's shared files */
+	REBUILD_UNITS = REBUILD_MAPS + 1,
+	/* the Workshop items' sizes waited for this long before the first is
+	downloaded (the lightest first) */
+	REBUILD_INFO_WAIT_MILLISECONDS = 6000,
+	/* the checklist kept up this long once done: every tag made, or not */
+	REBUILD_SHOWN_DONE_MILLISECONDS = 3500,
+	REBUILD_SHOWN_PARTIAL_MILLISECONDS = 9000,
+};
+
+/* what a checklist row is: a map downloaded from the archive, a Workshop
+item installed by Steam (its maps), a map here, MCC's shared files, or a
+map not to be had */
+enum
+{
+	_unit_archive,
+	_unit_workshop,
+	_unit_here,
+	_unit_shared,
+	_unit_missing,
+};
+
+/* how a row is going */
+enum
+{
+	_unit_waiting,
+	_unit_downloading,
+	/* (downloaded, or here: its tags to be taken out) */
+	_unit_ready,
+	_unit_extracting,
+	_unit_done,
+	_unit_failed,
+	/* (its map not to be had: its tags left out) */
+	_unit_skipped,
 };
 
 /* where a map is to come from */
@@ -74,6 +121,8 @@ enum
 	_map_unavailable,
 	_map_workshop_missing,
 	_map_done,
+	/* (an MCC map not here whose Workshop item Steam installs: signed in) */
+	_map_workshop,
 };
 
 static char const *const setting_keys[REBUILD_SETTINGS] = { "faction", "type", "class", "custom_type", "hud", "name",
@@ -107,6 +156,30 @@ struct rebuild_map
 	unsigned long long size;
 	char path[256];
 	boolean downloaded;
+	/* (its checklist row; an MCC map's Workshop item's title, Steam's) */
+	short unit;
+	char item_title[64];
+	/* (why it is not to be had) */
+	char why[120];
+};
+
+struct rebuild_unit
+{
+	short kind;
+	short state;
+	/* (its map: a Workshop item's first) */
+	short map;
+	char workshop[24];
+	unsigned long long size;
+	/* (a Workshop item's size and title asked of Steam: its answer) */
+	short info;
+	char title[64];
+	char detail[120];
+	/* (downloaded so far, of 100; NONE for not known) */
+	short percent;
+	short tags;
+	short made;
+	char why[160];
 };
 
 struct rebuild_edit
@@ -148,6 +221,25 @@ static struct
 	unsigned long planning_since;
 	char message[200];
 	long made;
+	/* (the Workshop items installed for it, removed once its tags are out:
+	DELETE AFTER; one at a time, Steam's files thread taking each) */
+	unsigned long long removals[REBUILD_REMOVALS];
+	short removal_count;
+	/* the checklist (tag_rebuild_draw): its rows, the one the archive
+	downloads and the one Steam installs (NONE), since when it works, when
+	it ended and how (some of its tags not made) */
+	struct rebuild_unit units[REBUILD_UNITS];
+	short unit_count;
+	short archive_unit;
+	short steam_unit;
+	short shared_unit;
+	unsigned long working_since;
+	unsigned long ended_at;
+	boolean shown;
+	boolean incomplete;
+	char title[64];
+	short made_count;
+	short tag_total;
 } rebuild = { _tag_rebuild_idle, NULL, 0, "", FALSE, TRUE, 0, 0, "", NONE };
 
 /* ---------- private code */
@@ -172,6 +264,7 @@ static void rebuild_fail(
 	port_tag_profiles_downloaded_writes(0);
 	tag_injector_extract_end();
 	rebuild_release();
+	rebuild.ended_at = system_milliseconds() | 1;
 	rebuild.state = _tag_rebuild_failed;
 }
 
@@ -215,7 +308,9 @@ static short plan_map(
 	index = job->map_count++;
 	csmemset(&job->maps[index], 0, sizeof(job->maps[index]));
 	job->maps[index].source = source;
-	job->maps[index].state = source == _map_source_none ? _map_unavailable : _map_looking;
+	/* (a map of no source known: looked for by its name as Custom
+	Edition's, its tags' fingerprints telling whether they are the owner's) */
+	job->maps[index].state = source == _map_source_none && !name[0] ? _map_unavailable : _map_looking;
 	snprintf(job->maps[index].name, sizeof(job->maps[index].name), "%s", name);
 	snprintf(job->maps[index].file, sizeof(job->maps[index].file), "%s", file);
 	snprintf(job->maps[index].version, sizeof(job->maps[index].version), "%s", version);
@@ -321,6 +416,36 @@ static boolean instructions_read(
 	return read && strlen(job->id) == 32;
 }
 
+/* an MCC map here: of its name, of its Workshop item when it names one (its
+path the level's) */
+static boolean mcc_map_find(
+	struct rebuild_map *map)
+{
+	short count = mcc_maps_count(FALSE);
+	short mcc;
+
+	short pass;
+
+	/* (first its item's; then one of the name in a package of no item known,
+	copied in by hand: its tags' fingerprints tell whether it is the owner's) */
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (mcc = 0; mcc < count; mcc++)
+		{
+			char const *level_name = mcc_maps_level_name(mcc);
+			char const *item = mcc_maps_item_id(mcc);
+
+			if (!level_name || _stricmp(tag_name_strip_path(level_name), map->name))
+				continue;
+			if (pass ? map->workshop[0] && item[0] : map->workshop[0] && strcmp(item, map->workshop))
+				continue;
+			snprintf(map->path, sizeof(map->path), "%s", level_name);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /* the maps looked for: here, in the archive, or none. FALSE while the
 archive's list is not read */
 static boolean plan_maps(
@@ -339,22 +464,12 @@ static boolean plan_maps(
 			continue;
 		if (map->source == _map_source_mcc)
 		{
-			short count = mcc_maps_count(FALSE);
-			short mcc;
-
-			map->state = _map_workshop_missing;
-			for (mcc = 0; mcc < count; mcc++)
-			{
-				char const *level_name = mcc_maps_level_name(mcc);
-
-				if (level_name && !_stricmp(tag_name_strip_path(level_name), map->name) &&
-					(!map->workshop[0] || !strcmp(mcc_maps_item_id(mcc), map->workshop)))
-				{
-					snprintf(map->path, sizeof(map->path), "%s", level_name);
-					map->state = _map_here;
-					break;
-				}
-			}
+			/* (not here: its Workshop item installed by Steam, on a build that
+			can reach it; whether signed in is asked as it is started) */
+			if (mcc_map_find(map))
+				map->state = _map_here;
+			else
+				map->state = map->workshop[0] && steam_downloads_supported() ? _map_workshop : _map_workshop_missing;
 			continue;
 		}
 		/* (a Custom Edition map: that version here, else the archive's) */
@@ -364,9 +479,27 @@ static boolean plan_maps(
 			map->state = _map_here;
 			continue;
 		}
+		/* (no version known: the archive's one map of the name) */
 		if (!map->version[0])
 		{
-			map->state = _map_unavailable;
+			unsigned long found = 0;
+
+			switch (map_archive_lookup_name(map->name, &found, &map->size))
+			{
+			case MAP_ARCHIVE_LOOKUP_FOUND:
+				snprintf(map->version, sizeof(map->version), "%08lX", found);
+				map->state = _map_archive;
+				break;
+			case MAP_ARCHIVE_LOOKUP_MISSING:
+				map->state = _map_unavailable;
+				break;
+			default:
+				if (now - rebuild.planning_since < REBUILD_ARCHIVE_WAIT_MILLISECONDS)
+					settled = FALSE;
+				else
+					map->state = _map_unavailable;
+				break;
+			}
 			continue;
 		}
 		map_archive_start();
@@ -387,6 +520,338 @@ static boolean plan_maps(
 		}
 	}
 	return settled;
+}
+
+/* ---------- the work: each row's download, and each map's tags taken out
+
+Two downloads at a time: the map archive's (its maps the lightest first) and
+Steam's (its Workshop items the lightest first, their sizes asked of it),
+MCC's shared files with them; and a map a tick its tags taken out, as soon
+as it is here. A map not had (not downloaded, not opened) leaves its tags
+out, and the rest goes on: the profile made without them (incomplete). */
+
+static void unit_fail(
+	struct rebuild_job *job,
+	struct rebuild_unit *unit,
+	char const *why)
+{
+	short index;
+
+	unit->state = _unit_failed;
+	snprintf(unit->why, sizeof(unit->why), "%s", why);
+	error(_error_silent, "tag rebuild: %s: %s", unit->title, why);
+	/* (its maps not to be had: their tags left out) */
+	for (index = 0; index < job->map_count; index++)
+	{
+		struct rebuild_map *map = &job->maps[index];
+
+		if (map->unit == unit - rebuild.units && map->state != _map_done)
+		{
+			map->state = _map_unavailable;
+			snprintf(map->why, sizeof(map->why), "%s", why);
+		}
+	}
+}
+
+/* the archive's: the lightest map waiting downloaded, then waited for */
+static void archive_lane(
+	struct rebuild_job *job)
+{
+	struct rebuild_unit *unit;
+	struct rebuild_map *map;
+	unsigned long long done = 0;
+	unsigned long long total = 0;
+	unsigned long rate = 0;
+	char why[128] = "";
+	short index;
+
+	if (rebuild.archive_unit == NONE)
+	{
+		short best = NONE;
+		char file[128];
+		char other[256];
+		char digits[12];
+		short digit;
+
+		for (index = 0; index < rebuild.unit_count; index++)
+		{
+			unit = &rebuild.units[index];
+			if (unit->kind == _unit_archive && unit->state == _unit_waiting &&
+				(best == NONE || unit->size < rebuild.units[best].size))
+				best = index;
+		}
+		if (best == NONE)
+			return;
+		unit = &rebuild.units[best];
+		map = &job->maps[unit->map];
+		/* (another version of the name here: this one beside it, named for
+		its version's digits, lowercase, as map sharing names one) */
+		snprintf(digits, sizeof(digits), "%s", map->version);
+		for (digit = 0; digits[digit]; digit++)
+		{
+			if (digits[digit] >= 'A' && digits[digit] <= 'F')
+				digits[digit] = (char)(digits[digit] - 'A' + 'a');
+		}
+		if (custom_edition_map_file_path(map->name, other))
+			snprintf(file, sizeof(file), "%s_%s.map", map->name, digits);
+		else
+			snprintf(file, sizeof(file), "%s.map", map->name);
+		if (!map_archive_fetch(map->name, strtoul(map->version, NULL, 16), file))
+		{
+			unit_fail(job, unit, "The map archive could not be asked for it.");
+			return;
+		}
+		unit->state = _unit_downloading;
+		unit->percent = 0;
+		rebuild.archive_unit = best;
+		return;
+	}
+	unit = &rebuild.units[rebuild.archive_unit];
+	map = &job->maps[unit->map];
+	switch (map_archive_fetch_status(&done, &total, &rate, NULL, why, sizeof(why)))
+	{
+	case MAP_ARCHIVE_FETCH_RUNNING:
+		unit->percent = total ? (short)(done * 100 / total) : 0;
+		if (total)
+			unit->size = total;
+		return;
+	case MAP_ARCHIVE_FETCH_DONE:
+		map_archive_fetch_end();
+		custom_edition_maps_look_again();
+		map->downloaded = TRUE;
+		rebuild.archive_unit = NONE;
+		unit->percent = 100;
+		if (custom_edition_map_find_version(map->name, strtoul(map->version, NULL, 16), map->path))
+		{
+			map->state = _map_here;
+			unit->state = _unit_ready;
+		}
+		else
+			unit_fail(job, unit, "Downloaded, but custom_maps does not have it.");
+		return;
+	default:
+		map_archive_fetch_end();
+		rebuild.archive_unit = NONE;
+		map->path[0] = 0;
+		unit_fail(job, unit, why[0] ? why : "The map archive's download failed.");
+		return;
+	}
+}
+
+/* a Workshop item's size and title, asked of Steam (signed in): its answer */
+static short workshop_info(
+	struct rebuild_unit *unit)
+{
+	unsigned long long size = 0;
+	char title[96];
+
+	if (unit->info == 1 || unit->info == -1)
+		return unit->info;
+	unit->info = (short)steam_downloads_item_info(strtoull(unit->workshop, NULL, 10), &size, title, sizeof(title));
+	if (unit->info == 1)
+	{
+		unit->size = size;
+		if (title[0])
+			snprintf(unit->title, sizeof(unit->title), "%s", title);
+	}
+	return unit->info;
+}
+
+/* Steam's: the lightest Workshop item waiting installed (its maps with
+it), then waited for */
+static void steam_lane(
+	struct rebuild_job *job,
+	unsigned long now)
+{
+	struct rebuild_unit *unit;
+	unsigned long progress[3];
+	short status;
+	short index;
+	short unit_index;
+
+	if (rebuild.steam_unit == NONE)
+	{
+		short best = NONE;
+		boolean asking = FALSE;
+
+		for (index = 0; index < rebuild.unit_count; index++)
+		{
+			unit = &rebuild.units[index];
+			if (unit->kind != _unit_workshop || unit->state != _unit_waiting)
+				continue;
+			switch (workshop_info(unit))
+			{
+			case 0:
+				asking = TRUE;
+				break;
+			case -1:
+				/* (signed in, Steam has none of it: not to be had) */
+				if (steam_downloads_signed_in())
+				{
+					unit_fail(job, unit, "Steam has no Workshop item of that id, or no files of it.");
+					continue;
+				}
+				break;
+			}
+			/* (one of size known before one not) */
+			if (best == NONE || (unit->info == 1 && (rebuild.units[best].info != 1 ||
+				unit->size < rebuild.units[best].size)))
+				best = index;
+		}
+		if (best == NONE || (asking && now - rebuild.working_since < REBUILD_INFO_WAIT_MILLISECONDS))
+			return;
+		unit = &rebuild.units[best];
+		if (!steam_downloads_install_start(strtoull(unit->workshop, NULL, 10)))
+		{
+			unit_fail(job, unit, "Not signed in to Steam: its maps come from the Steam Workshop.");
+			return;
+		}
+		unit->state = _unit_downloading;
+		unit->percent = 0;
+		rebuild.steam_unit = best;
+		return;
+	}
+	unit = &rebuild.units[rebuild.steam_unit];
+	unit_index = rebuild.steam_unit;
+	status = (short)steam_downloads_install_status();
+	if (status == STEAM_INSTALL_UNDER_WAY)
+	{
+		steam_downloads_install_progress(progress);
+		if (progress[1])
+		{
+			unit->percent = (short)((unsigned long long)progress[0] * 100 / progress[1]);
+			unit->size = (unsigned long long)progress[1] * 1024;
+		}
+		return;
+	}
+	rebuild.steam_unit = NONE;
+	if (status != STEAM_INSTALL_DONE)
+	{
+		char why[160];
+
+		steam_downloads_install_why(why, sizeof(why));
+		unit_fail(job, unit, why);
+		return;
+	}
+	unit->percent = 100;
+	mcc_maps_rescan();
+	/* (each map of the item: here now, or not in it) */
+	unit->state = _unit_failed;
+	for (index = 0; index < job->map_count; index++)
+	{
+		struct rebuild_map *map = &job->maps[index];
+
+		if (map->unit != unit_index)
+			continue;
+		map->downloaded = TRUE;
+		if (mcc_map_find(map))
+		{
+			map->state = _map_here;
+			unit->state = _unit_ready;
+		}
+		else
+		{
+			map->state = _map_unavailable;
+			snprintf(map->why, sizeof(map->why), "Installed, but the item has no map of that name.");
+			error(_error_silent, "tag rebuild: Workshop item %s installed, but %s is not in it", unit->workshop,
+				map->name);
+		}
+	}
+	if (unit->state == _unit_failed)
+		snprintf(unit->why, sizeof(unit->why), "Installed, but none of its maps the profile names is in it.");
+	/* (its item let go once its tags are out, unless the maps are kept) */
+	if (!rebuild.keep && rebuild.removal_count < REBUILD_REMOVALS)
+		rebuild.removals[rebuild.removal_count++] = strtoull(unit->workshop, NULL, 10);
+}
+
+/* MCC's shared files (fetched with the first Workshop item): their row */
+static void shared_lane(
+	void)
+{
+	struct rebuild_unit *unit;
+
+	if (rebuild.shared_unit == NONE)
+		return;
+	unit = &rebuild.units[rebuild.shared_unit];
+	if (unit->state != _unit_downloading)
+		return;
+	switch (steam_downloads_shared_state())
+	{
+	case 1:
+		return;
+	case -1:
+		unit->state = _unit_failed;
+		snprintf(unit->why, sizeof(unit->why), "Steam did not give them: MCC maps' tags may not be taken out.");
+		return;
+	default:
+		unit->state = _unit_done;
+		unit->percent = 100;
+		return;
+	}
+}
+
+static void extract_map(struct rebuild_job *job, short map_index);
+
+/* a map here a tick, its tags taken out: MCC's once MCC's shared files are
+in (they are read with them). Its row done once all its maps are */
+static void extract_step(
+	struct rebuild_job *job)
+{
+	boolean shared_coming = rebuild.shared_unit != NONE &&
+		rebuild.units[rebuild.shared_unit].state == _unit_downloading;
+	short index;
+
+	for (index = 0; index < job->map_count; index++)
+	{
+		struct rebuild_map *map = &job->maps[index];
+		struct rebuild_unit *unit;
+		short other;
+		boolean left = FALSE;
+		boolean made_any = FALSE;
+
+		if (map->state != _map_here || map->unit == NONE)
+			continue;
+		unit = &rebuild.units[map->unit];
+		if (unit->state != _unit_ready && unit->state != _unit_extracting)
+			continue;
+		if (map->source == _map_source_mcc && shared_coming)
+			continue;
+		unit->state = _unit_extracting;
+		extract_map(job, index);
+		for (other = 0; other < job->map_count; other++)
+		{
+			if (job->maps[other].unit != map->unit)
+				continue;
+			left = left || job->maps[other].state == _map_here;
+			made_any = made_any || job->maps[other].state == _map_done;
+		}
+		if (left)
+			return;
+		if (made_any)
+			unit->state = _unit_done;
+		else
+		{
+			unit->state = _unit_failed;
+			snprintf(unit->why, sizeof(unit->why), "%s", map->why[0] ? map->why : "Its tags could not be taken out.");
+		}
+		return;
+	}
+}
+
+/* whether every row is done with (made, failed or left out) */
+static boolean work_settled(
+	void)
+{
+	short index;
+
+	for (index = 0; index < rebuild.unit_count; index++)
+	{
+		short state = rebuild.units[index].state;
+
+		if (state == _unit_waiting || state == _unit_downloading || state == _unit_ready || state == _unit_extracting)
+			return FALSE;
+	}
+	return TRUE;
 }
 
 /* the profile made into: the downloaded one given, else a new one */
@@ -438,6 +903,7 @@ static void extract_map(
 	{
 		error(_error_silent, "tag rebuild: %s cannot be opened", map->path);
 		map->state = _map_unavailable;
+		snprintf(map->why, sizeof(map->why), "The map could not be opened.");
 		return;
 	}
 	for (index = 0; index < job->tag_count; index++)
@@ -456,6 +922,8 @@ static void extract_map(
 			continue;
 		}
 		tag->made = TRUE;
+		if (map->unit != NONE)
+			rebuild.units[map->unit].made++;
 		/* (the bundle the owner's was, by its fingerprint) */
 		made = port_tag_profiles_tag_find_from(target, tag->group, tag->path, tag->map);
 		if (tag->fingerprint[0] && made != NONE && port_tag_profiles_tag_fingerprint(target, made, digits, sizeof(digits)))
@@ -469,8 +937,9 @@ static void extract_map(
 	}
 	tag_injector_extract_end();
 	map->state = _map_done;
-	/* (a map downloaded for this alone, let go once its tags are out) */
-	if (map->downloaded && !rebuild.keep)
+	/* (a map downloaded for this alone, let go once its tags are out: a
+	Workshop item's whole, once all its maps' are, tag_rebuild_tick) */
+	if (map->downloaded && !rebuild.keep && map->source != _map_source_mcc)
 	{
 		if (DeleteFileA(map->path))
 			error(_error_silent, "tag rebuild: %s deleted, its tags taken out", map->path);
@@ -531,6 +1000,16 @@ static void finish(
 		}
 	}
 	port_tag_profiles_downloaded_writes(0);
+	/* (none of its tags made, into a profile new for it: none kept, and it
+	failed) */
+	if (!made && target != NONE && !rebuild.into_downloaded)
+	{
+		port_tag_profiles_delete(target);
+		port_tag_profiles_scan();
+		rebuild.folder[0] = 0;
+		rebuild_fail("None of its tags could be made: none of its maps could be had.");
+		return;
+	}
 	if (target != NONE)
 	{
 		for (author = 0; author < job->author_count; author++)
@@ -543,11 +1022,15 @@ static void finish(
 	}
 	port_tag_profiles_scan();
 	rebuild.made = rebuild_target();
+	rebuild.incomplete = made < job->tag_count;
+	rebuild.made_count = made;
+	rebuild.tag_total = job->tag_count;
 	snprintf(rebuild.message, sizeof(rebuild.message), "Made %s: %d of its %d tags%s%s.", job->name, made,
 		job->tag_count, checked ? (differ ? ", some not the owner's bundles (another build of the map)" :
-		", each its owner's") : "", made < job->tag_count ? "; the rest's maps are not to be had" : "");
+		", each its owner's") : "", made < job->tag_count ? "; the rest's maps could not be had (incomplete)" : "");
 	error(_error_silent, "tag rebuild: %s", rebuild.message);
 	rebuild_release();
+	rebuild.ended_at = system_milliseconds() | 1;
 	rebuild.state = _tag_rebuild_done;
 }
 
@@ -581,6 +1064,13 @@ boolean tag_rebuild_start(
 	snprintf(rebuild.folder, sizeof(rebuild.folder), "%s", into != NONE ? port_tag_profiles_folder(into) : "");
 	rebuild.cursor = 0;
 	rebuild.made = NONE;
+	rebuild.unit_count = 0;
+	rebuild.archive_unit = NONE;
+	rebuild.steam_unit = NONE;
+	rebuild.shared_unit = NONE;
+	rebuild.shown = FALSE;
+	rebuild.incomplete = FALSE;
+	rebuild.ended_at = 0;
 	snprintf(rebuild.message, sizeof(rebuild.message), "Reading its instructions...");
 	rebuild.state = _tag_rebuild_fetching;
 	return TRUE;
@@ -589,13 +1079,124 @@ boolean tag_rebuild_start(
 void tag_rebuild_cancel(
 	void)
 {
-	/* (once its tags are being made, it goes on to its end) */
-	if (rebuild.state == _tag_rebuild_extracting)
+	/* (once begun, it goes on to its end: its checklist up, nothing else
+	taken) */
+	if (rebuild.state == _tag_rebuild_downloading || rebuild.state == _tag_rebuild_extracting)
 		return;
-	if (rebuild.state == _tag_rebuild_downloading)
-		map_archive_fetch_end();
 	rebuild_release();
 	rebuild.state = _tag_rebuild_idle;
+}
+
+/* (confirmed) the checklist's rows: the maps here, then those the archive
+downloads and Steam's Workshop items (each the lightest first), MCC's
+shared files, and the maps not to be had */
+static void units_build(
+	struct rebuild_job *job)
+{
+	static short const order[] = { _map_here, _map_archive, _map_workshop };
+	short pass;
+	short index;
+
+	rebuild.unit_count = 0;
+	rebuild.archive_unit = NONE;
+	rebuild.steam_unit = NONE;
+	rebuild.shared_unit = NONE;
+	for (index = 0; index < job->map_count; index++)
+		job->maps[index].unit = NONE;
+	for (pass = 0; pass <= (short)NUMBEROF(order); pass++)
+	{
+		for (index = 0; index < job->map_count; index++)
+		{
+			struct rebuild_map *map = &job->maps[index];
+			struct rebuild_unit *unit = NULL;
+			short tag;
+			short at;
+
+			if (map->unit != NONE)
+				continue;
+			if (pass < (short)NUMBEROF(order) ? map->state != order[pass] :
+				map->state != _map_unavailable && map->state != _map_workshop_missing)
+				continue;
+			/* (a Workshop item's maps: one row) */
+			if (map->state == _map_workshop)
+			{
+				for (at = 0; at < rebuild.unit_count && !unit; at++)
+				{
+					if (rebuild.units[at].kind == _unit_workshop && !strcmp(rebuild.units[at].workshop, map->workshop))
+						unit = &rebuild.units[at];
+				}
+			}
+			if (!unit)
+			{
+				if (rebuild.unit_count == REBUILD_UNITS)
+					continue;
+				unit = &rebuild.units[rebuild.unit_count++];
+				csmemset(unit, 0, sizeof(*unit));
+				unit->map = index;
+				unit->percent = NONE;
+				snprintf(unit->title, sizeof(unit->title), "%s", map->name);
+				switch (map->state)
+				{
+				case _map_here:
+					unit->kind = _unit_here;
+					unit->state = _unit_ready;
+					snprintf(unit->detail, sizeof(unit->detail), "%s", map->source == _map_source_mcc ?
+						"Here, in mcc_maps" : "Here, in custom_maps");
+					break;
+				case _map_archive:
+					unit->kind = _unit_archive;
+					unit->size = map->size;
+					snprintf(unit->detail, sizeof(unit->detail), "From the map archive");
+					break;
+				case _map_workshop:
+					unit->kind = _unit_workshop;
+					snprintf(unit->workshop, sizeof(unit->workshop), "%s", map->workshop);
+					if (map->item_title[0])
+						snprintf(unit->title, sizeof(unit->title), "%s", map->item_title);
+					else
+						snprintf(unit->title, sizeof(unit->title), "Workshop item %s", map->workshop);
+					snprintf(unit->detail, sizeof(unit->detail), "From the Steam Workshop: %s", map->name);
+					break;
+				default:
+					unit->kind = _unit_missing;
+					unit->state = _unit_skipped;
+					snprintf(unit->detail, sizeof(unit->detail), "%s", map->source == _map_source_mcc ?
+						(map->workshop[0] ? "This build can't reach Steam" : "No Steam Workshop item is known for it") :
+						map->version[0] || map->name[0] ? "Not in the map archive" : "Its map is not known");
+					break;
+				}
+			}
+			else
+			{
+				size_t length = strlen(unit->detail);
+
+				snprintf(unit->detail + length, sizeof(unit->detail) - length, ", %s", map->name);
+			}
+			map->unit = (short)(unit - rebuild.units);
+			for (tag = 0; tag < job->tag_count; tag++)
+				unit->tags += job->tags[tag].map_index == index;
+		}
+	}
+	/* (MCC's shared files, with the first Workshop item, when missing) */
+	for (index = 0; index < rebuild.unit_count; index++)
+	{
+		if (rebuild.units[index].kind != _unit_workshop)
+			continue;
+		if (steam_downloads_shared_fetch() == 1 && rebuild.unit_count < REBUILD_UNITS)
+		{
+			struct rebuild_unit *unit = &rebuild.units[rebuild.unit_count];
+
+			csmemset(unit, 0, sizeof(*unit));
+			unit->kind = _unit_shared;
+			unit->state = _unit_downloading;
+			unit->map = NONE;
+			unit->percent = NONE;
+			snprintf(unit->title, sizeof(unit->title), "MCC's shared files");
+			snprintf(unit->detail, sizeof(unit->detail), "From Steam: the bitmaps and sounds MCC maps read");
+			rebuild.shared_unit = rebuild.unit_count++;
+		}
+		break;
+	}
 }
 
 boolean tag_rebuild_confirm(
@@ -603,8 +1204,28 @@ boolean tag_rebuild_confirm(
 {
 	if (rebuild.state != _tag_rebuild_planned || !rebuild.job)
 		return FALSE;
+	/* (its MCC maps' Workshop items need a Steam sign-in) */
+	if (tag_rebuild_steam_needed() && !steam_downloads_signed_in())
+	{
+		snprintf(rebuild.message, sizeof(rebuild.message), "Its MCC maps come from the Steam Workshop: sign in to Steam "
+			"(MODS > MCC MAPS > STEAM WORKSHOP), or it cannot be downloaded.");
+		return FALSE;
+	}
+	units_build(rebuild.job);
+	snprintf(rebuild.title, sizeof(rebuild.title), "%s", rebuild.job->name[0] ? rebuild.job->name : "Tag profile");
+	/* (the profile made first: each map's tags go in as it comes) */
+	if (!target_make(rebuild.job))
+	{
+		rebuild_fail("The profile cannot be made (the log says why).");
+		return FALSE;
+	}
 	rebuild.cursor = 0;
+	rebuild.working_since = system_milliseconds();
+	rebuild.ended_at = 0;
+	rebuild.shown = TRUE;
 	rebuild.state = _tag_rebuild_downloading;
+	/* (a download tried: counted on its owner's creator profile) */
+	tag_publish_downloaded(rebuild.job->id, "rebuild");
 	return TRUE;
 }
 
@@ -659,7 +1280,8 @@ void tag_rebuild_details(
 	{
 		struct rebuild_map const *map = &job->maps[index];
 		char const *state = map->state == _map_here ? "here" : map->state == _map_archive ? "from the map archive" :
-			map->state == _map_workshop_missing ? "its Workshop item is not downloaded" :
+			map->state == _map_workshop_missing ? "its Workshop item cannot be installed here" :
+			map->state == _map_workshop ? "from the Steam Workshop (signed in)" :
 			map->state == _map_done ? "done" : map->state == _map_looking ? "..." : "not to be had";
 
 		if (map->state == _map_archive)
@@ -676,6 +1298,15 @@ void tag_rebuild_tick(
 	struct rebuild_job *job = rebuild.job;
 	unsigned long now = system_milliseconds();
 
+	/* (the Workshop items installed for one made, its maps not kept: removed
+	once it is no longer at work) */
+	if (rebuild.removal_count && rebuild.state != _tag_rebuild_downloading &&
+		rebuild.state != _tag_rebuild_extracting && steam_downloads_remove_item(rebuild.removals[0]))
+	{
+		error(_error_silent, "tag rebuild: Workshop item %llu removed, its tags taken out", rebuild.removals[0]);
+		rebuild.removal_count--;
+		memmove(&rebuild.removals[0], &rebuild.removals[1], rebuild.removal_count * sizeof(rebuild.removals[0]));
+	}
 	switch (rebuild.state)
 	{
 	case _tag_rebuild_fetching:
@@ -711,100 +1342,602 @@ void tag_rebuild_tick(
 
 			for (index = 0; index < job->map_count; index++)
 				missing += job->maps[index].state == _map_unavailable || job->maps[index].state == _map_workshop_missing;
-			snprintf(rebuild.message, sizeof(rebuild.message), "%d maps: %d not to be had. START makes it.",
+			snprintf(rebuild.message, sizeof(rebuild.message), "%d maps: %d not to be had.",
 				job->map_count, missing);
 		}
 		rebuild.state = _tag_rebuild_planned;
 		return;
+	case _tag_rebuild_planned:
+		/* (its Workshop items' titles and sizes, signed in: the question
+		names them) */
+		{
+			short index;
+
+			for (index = 0; steam_downloads_signed_in() && index < job->map_count; index++)
+			{
+				struct rebuild_map *map = &job->maps[index];
+				unsigned long long size = 0;
+				char title[96];
+
+				if (map->state == _map_workshop && !map->item_title[0] &&
+					steam_downloads_item_info(strtoull(map->workshop, NULL, 10), &size, title, sizeof(title)) == 1)
+				{
+					snprintf(map->item_title, sizeof(map->item_title), "%s", title[0] ? title : map->workshop);
+					map->size = size;
+				}
+			}
+		}
+		return;
 	case _tag_rebuild_downloading:
-	{
-		struct rebuild_map *map;
-
-		while (rebuild.cursor < job->map_count && job->maps[rebuild.cursor].state != _map_archive)
-			rebuild.cursor++;
-		if (rebuild.cursor == job->map_count)
-		{
-			if (!target_make(job))
-			{
-				rebuild_fail("The profile cannot be made (the log says why).");
-				return;
-			}
-			rebuild.cursor = 0;
-			rebuild.state = _tag_rebuild_extracting;
-			return;
-		}
-		map = &job->maps[rebuild.cursor];
-		if (!map->downloaded && !map->path[0])
-		{
-			char file[128];
-			char other[256];
-			char digits[12];
-			short digit;
-
-			/* (another version of the name here: this one beside it, named
-			for its version's digits, lowercase, as map sharing names one) */
-			snprintf(digits, sizeof(digits), "%s", map->version);
-			for (digit = 0; digits[digit]; digit++)
-			{
-				if (digits[digit] >= 'A' && digits[digit] <= 'F')
-					digits[digit] = (char)(digits[digit] - 'A' + 'a');
-			}
-			if (custom_edition_map_file_path(map->name, other))
-				snprintf(file, sizeof(file), "%s_%s.map", map->name, digits);
-			else
-				snprintf(file, sizeof(file), "%s.map", map->name);
-			if (!map_archive_fetch(map->name, strtoul(map->version, NULL, 16), file))
-			{
-				map->state = _map_unavailable;
-				return;
-			}
-			snprintf(map->path, sizeof(map->path), "...");
-			snprintf(rebuild.message, sizeof(rebuild.message), "Downloading %s...", map->name);
-			return;
-		}
-		{
-			unsigned long long done = 0;
-			unsigned long long total = 0;
-			unsigned long rate = 0;
-			char why[128] = "";
-
-			switch (map_archive_fetch_status(&done, &total, &rate, NULL, why, sizeof(why)))
-			{
-			case MAP_ARCHIVE_FETCH_RUNNING:
-				snprintf(rebuild.message, sizeof(rebuild.message), "Downloading %s: %llu of %llu MB...", map->name,
-					done / (1024 * 1024), total / (1024 * 1024));
-				return;
-			case MAP_ARCHIVE_FETCH_DONE:
-				map_archive_fetch_end();
-				custom_edition_maps_look_again();
-				map->downloaded = TRUE;
-				if (custom_edition_map_find_version(map->name, strtoul(map->version, NULL, 16), map->path))
-					map->state = _map_here;
-				else
-					map->state = _map_unavailable;
-				return;
-			default:
-				map_archive_fetch_end();
-				error(_error_silent, "tag rebuild: %s was not downloaded: %s", map->name, why);
-				map->path[0] = 0;
-				map->state = _map_unavailable;
-				return;
-			}
-		}
-	}
 	case _tag_rebuild_extracting:
-		/* (a map a tick: its tags taken out) */
-		while (rebuild.cursor < job->map_count && job->maps[rebuild.cursor].state != _map_here)
-			rebuild.cursor++;
-		if (rebuild.cursor == job->map_count)
-		{
+		archive_lane(job);
+		steam_lane(job, now);
+		shared_lane();
+		extract_step(job);
+		if (rebuild.state == _tag_rebuild_downloading && rebuild.archive_unit == NONE && rebuild.steam_unit == NONE &&
+			work_settled())
 			finish(job);
-			return;
-		}
-		snprintf(rebuild.message, sizeof(rebuild.message), "Taking its tags out of %s...", job->maps[rebuild.cursor].name);
-		extract_map(job, rebuild.cursor);
 		return;
 	default:
 		return;
+	}
+}
+
+/* ---------- the plan read (a creator profile's DETAILS) */
+
+char const *tag_rebuild_id(
+	void)
+{
+	return rebuild.job && rebuild.state != _tag_rebuild_idle ? rebuild.job->id : "";
+}
+
+boolean tag_rebuild_profile(
+	char const **name,
+	char const **owner,
+	long *revision)
+{
+	struct rebuild_job const *job = rebuild.job;
+
+	if (!job || rebuild.state < _tag_rebuild_planning)
+		return FALSE;
+	*name = job->name;
+	*owner = job->owner;
+	*revision = job->revision;
+	return TRUE;
+}
+
+short tag_rebuild_tag_count(
+	void)
+{
+	return rebuild.job && rebuild.state >= _tag_rebuild_planning ? rebuild.job->tag_count : 0;
+}
+
+unsigned long tag_rebuild_tag_group(
+	short tag)
+{
+	return tag >= 0 && tag < tag_rebuild_tag_count() ? rebuild.job->tags[tag].group : 0;
+}
+
+boolean tag_rebuild_tag_stock(
+	short tag)
+{
+	return tag >= 0 && tag < tag_rebuild_tag_count() && rebuild.job->tags[tag].stock;
+}
+
+static boolean map_of_kind(
+	struct rebuild_map const *map,
+	short kind)
+{
+	/* (a map of no source known: with Custom Edition's, as not to be had) */
+	return kind == _tag_rebuild_maps_mcc ? map->source == _map_source_mcc :
+		kind == _tag_rebuild_maps_custom && map->source != _map_source_mcc;
+}
+
+short tag_rebuild_map_count(
+	short kind)
+{
+	struct rebuild_job const *job = rebuild.job;
+	short count = 0;
+	short index;
+
+	if (!job || rebuild.state < _tag_rebuild_planning)
+		return 0;
+	/* (the stock game's: one, its tags' maps named as the profile has them) */
+	if (kind == _tag_rebuild_maps_stock)
+	{
+		for (index = 0; index < job->tag_count; index++)
+		{
+			if (job->tags[index].stock)
+				return 1;
+		}
+		return 0;
+	}
+	for (index = 0; index < job->map_count; index++)
+		count += map_of_kind(&job->maps[index], kind);
+	return count;
+}
+
+boolean tag_rebuild_map(
+	short kind,
+	short index,
+	char const **name,
+	short *where)
+{
+	struct rebuild_job const *job = rebuild.job;
+	short at;
+
+	if (!job || rebuild.state < _tag_rebuild_planning || index < 0)
+		return FALSE;
+	if (kind == _tag_rebuild_maps_stock)
+	{
+		if (index || !tag_rebuild_map_count(kind))
+			return FALSE;
+		*name = "Stock game";
+		*where = _tag_rebuild_map_here;
+		return TRUE;
+	}
+	for (at = 0; at < job->map_count; at++)
+	{
+		struct rebuild_map const *map = &job->maps[at];
+
+		if (!map_of_kind(map, kind) || index-- != 0)
+			continue;
+		*name = map->name;
+		switch (map->state)
+		{
+		case _map_looking: *where = _tag_rebuild_map_looking; break;
+		case _map_here:
+		case _map_done: *where = _tag_rebuild_map_here; break;
+		case _map_archive: *where = _tag_rebuild_map_archive; break;
+		case _map_workshop: *where = _tag_rebuild_map_steam; break;
+		case _map_workshop_missing: *where = _tag_rebuild_map_workshop; break;
+		default:
+			/* (one whose download failed; an MCC map's Workshop item not to be
+			had; a Custom Edition map this build cannot download: the
+			browser's) */
+			if (map->why[0])
+				*where = _tag_rebuild_map_failed;
+			else if (map->source == _map_source_mcc)
+				*where = _tag_rebuild_map_workshop;
+			else
+				*where = !map_archive_available() ? _tag_rebuild_map_no_archive : _tag_rebuild_map_missing;
+			break;
+		}
+		return TRUE;
+	}
+	return FALSE;
+}
+
+boolean tag_rebuild_steam_needed(
+	void)
+{
+	short index;
+
+	for (index = 0; rebuild.job && rebuild.state >= _tag_rebuild_planning && index < rebuild.job->map_count; index++)
+	{
+		if (rebuild.job->maps[index].state == _map_workshop)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+void tag_rebuild_missing(
+	short *archive,
+	unsigned long long *archive_bytes,
+	short *steam,
+	short *missing)
+{
+	struct rebuild_job const *job = rebuild.job;
+	short index;
+
+	*archive = 0;
+	*archive_bytes = 0;
+	*steam = 0;
+	*missing = 0;
+	for (index = 0; job && rebuild.state >= _tag_rebuild_planning && index < job->map_count; index++)
+	{
+		struct rebuild_map const *map = &job->maps[index];
+
+		if (map->state == _map_archive)
+		{
+			(*archive)++;
+			*archive_bytes += map->size;
+		}
+		else if (map->state == _map_workshop)
+			(*steam)++;
+		else if (map->state == _map_unavailable || map->state == _map_workshop_missing)
+			(*missing)++;
+	}
+}
+
+short tag_rebuild_makeable(
+	void)
+{
+	struct rebuild_job const *job = rebuild.job;
+	short count = 0;
+	short index;
+
+	for (index = 0; job && rebuild.state >= _tag_rebuild_planning && index < job->tag_count; index++)
+	{
+		struct rebuild_tag const *tag = &job->tags[index];
+		short state = tag->map_index != NONE ? job->maps[tag->map_index].state : _map_unavailable;
+
+		count += tag->stock || state == _map_here || state == _map_archive || state == _map_done ||
+			state == _map_workshop;
+	}
+	return count;
+}
+
+/* ---------- the question DOWNLOAD asks (social_menu.c's modal) */
+
+short tag_rebuild_question(
+	char *text,
+	short size)
+{
+	struct rebuild_job const *job = rebuild.job;
+	short archive = 0;
+	short missing = 0;
+	short missing_tags = 0;
+	short items = 0;
+	short makeable = tag_rebuild_makeable();
+	unsigned long long archive_bytes = 0;
+	unsigned long long item_bytes = 0;
+	boolean item_sizes_known = TRUE;
+	char item_names[160] = "";
+	char missing_names[160] = "";
+	size_t length = 0;
+	short index;
+	short tag;
+
+	text[0] = 0;
+	if (!job || rebuild.state != _tag_rebuild_planned)
+		return _tag_rebuild_ask_none;
+	for (index = 0; index < job->map_count; index++)
+	{
+		struct rebuild_map const *map = &job->maps[index];
+		short other;
+		boolean first = TRUE;
+
+		switch (map->state)
+		{
+		case _map_archive:
+			archive++;
+			archive_bytes += map->size;
+			break;
+		case _map_workshop:
+			/* (an item's maps: the item once) */
+			for (other = 0; other < index && first; other++)
+				first = job->maps[other].state != _map_workshop || strcmp(job->maps[other].workshop, map->workshop);
+			if (!first)
+				break;
+			items++;
+			if (map->item_title[0] && map->size)
+				item_bytes += map->size;
+			else
+				item_sizes_known = FALSE;
+			if (strlen(item_names) + strlen(map->item_title[0] ? map->item_title : map->name) + 3 < sizeof(item_names))
+			{
+				if (item_names[0])
+					strcat(item_names, ", ");
+				strcat(item_names, map->item_title[0] ? map->item_title : map->name);
+			}
+			break;
+		case _map_unavailable:
+		case _map_workshop_missing:
+			missing++;
+			for (tag = 0; tag < job->tag_count; tag++)
+				missing_tags += job->tags[tag].map_index == index;
+			if (strlen(missing_names) + strlen(map->name) + 3 < sizeof(missing_names))
+			{
+				if (missing_names[0])
+					strcat(missing_names, ", ");
+				strcat(missing_names, map->name[0] ? map->name : "?");
+			}
+			break;
+		}
+	}
+	length += (size_t)snprintf(text + length, size - length, "%s, revision %ld, by %s: %d tags from %d maps.\r\r",
+		job->name, job->revision, job->owner, job->tag_count, job->map_count);
+	if (items && !steam_downloads_signed_in())
+	{
+		snprintf(text + length, size - length, "%d of its maps come from the Steam Workshop (%s): sign in to Steam to "
+			"download them.\r\rWithout a Steam sign-in this tag profile can't be downloaded.", items, item_names);
+		return _tag_rebuild_ask_sign_in;
+	}
+	if (!archive && !items)
+		length += (size_t)snprintf(text + length, size - length, "Every map it needs is here: nothing is downloaded.\r");
+	else
+	{
+		length += (size_t)snprintf(text + length, size - length, "To download:\r");
+		if (archive && length < (size_t)size)
+			length += (size_t)snprintf(text + length, size - length, "- %d map%s from the map archive (%.1f MB)\r",
+				archive, archive == 1 ? "" : "s", (double)archive_bytes / (1024.0 * 1024.0));
+		if (items && length < (size_t)size)
+		{
+			if (item_sizes_known)
+				length += (size_t)snprintf(text + length, size - length, "- %d Steam Workshop item%s: %s (%.1f MB)\r",
+					items, items == 1 ? "" : "s", item_names, (double)item_bytes / (1024.0 * 1024.0));
+			else
+				length += (size_t)snprintf(text + length, size - length, "- %d Steam Workshop item%s: %s\r", items,
+					items == 1 ? "" : "s", item_names);
+		}
+	}
+	if (missing && length < (size_t)size)
+		length += (size_t)snprintf(text + length, size - length, "Not to be had: %s. Its %d tag%s left out.\r",
+			missing_names, missing_tags, missing_tags == 1 ? " is" : "s are");
+	if (makeable < job->tag_count && length < (size_t)size)
+		length += (size_t)snprintf(text + length, size - length, "%d of its %d tags can be made: it will be incomplete.\r",
+			makeable, job->tag_count);
+	if (!archive && !items)
+		return _tag_rebuild_ask_start;
+	if (length < (size_t)size)
+		snprintf(text + length, size - length, "\rKeep the maps downloaded, or delete them once its tags are out?");
+	return _tag_rebuild_ask_keep;
+}
+
+void tag_rebuild_keep_maps_set(
+	boolean keep)
+{
+	rebuild.keep = keep;
+}
+
+/* ---------- the checklist (interface.c, over everything, as the tag packs')
+
+A panel in the middle of the screen while the profile is made: its title,
+then a row a map or Workshop item: its name and where it comes from at the
+left, and at the right whether it waits, how far its download is (a bar
+under the row), its tags being taken out, done, failed (why, under it) or
+not to be had. Nothing is taken until it is done; then kept up a while */
+
+boolean tag_rebuild_checklist_shown(
+	void)
+{
+	unsigned long now = system_milliseconds();
+
+	if (!rebuild.shown)
+		return FALSE;
+	if (rebuild.state == _tag_rebuild_downloading || rebuild.state == _tag_rebuild_extracting)
+		return TRUE;
+	if ((rebuild.state == _tag_rebuild_done || rebuild.state == _tag_rebuild_failed) && rebuild.ended_at &&
+		now - rebuild.ended_at < (unsigned long)(rebuild.state == _tag_rebuild_done && !rebuild.incomplete ?
+			REBUILD_SHOWN_DONE_MILLISECONDS : REBUILD_SHOWN_PARTIAL_MILLISECONDS))
+		return TRUE;
+	rebuild.shown = FALSE;
+	return FALSE;
+}
+
+static void checklist_text(
+	long font_index,
+	real scale,
+	rectangle2d const *bounds,
+	real_argb_color const *color,
+	short justification,
+	char const *text)
+{
+	rectangle2d scaled = *bounds;
+	wchar_t wide[200];
+	short index;
+
+	for (index = 0; text[index] && index < (short)NUMBEROF(wide) - 1; index++)
+		wide[index] = (wchar_t)(unsigned char)text[index];
+	wide[index] = 0;
+	/* (the text's scale shrinks its clip rectangle too: widened to the box's) */
+	scaled.x1 = (short)(bounds->x0 + (bounds->x1 - bounds->x0) / scale + 0.5f);
+	rasterizer_text_set_scale(scale, (real)scaled.x0, (real)scaled.y0);
+	draw_string_set_draw_mode(font_index, NONE, justification, 0, color);
+	rasterizer_draw_unicode_string(&scaled, NULL, NULL, 0, wide);
+	rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
+}
+
+static void checklist_color(
+	real_argb_color *color,
+	real red,
+	real green,
+	real blue)
+{
+	color->alpha = 1.0f;
+	color->red = red;
+	color->green = green;
+	color->blue = blue;
+}
+
+/* a size, in MB or GB */
+static void size_text(
+	char *text,
+	size_t size,
+	unsigned long long bytes)
+{
+	if (bytes >= 1024ULL * 1024ULL * 1024ULL)
+		snprintf(text, size, "%.1f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+	else
+		snprintf(text, size, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+}
+
+void tag_rebuild_draw(
+	void)
+{
+	long font_index;
+	struct font_header *font;
+	real scale;
+	short line;
+	short screen_width;
+	short screen_height;
+	short width;
+	short height;
+	short row_height;
+	short padding;
+	short rows_fit;
+	short first = 0;
+	short shown;
+	rectangle2d panel;
+	rectangle2d bounds;
+	real_argb_color white;
+	real_argb_color grey;
+	real_argb_color blue;
+	real_argb_color red;
+	real_argb_color gold;
+	char text[200];
+	boolean working = rebuild.state == _tag_rebuild_downloading || rebuild.state == _tag_rebuild_extracting;
+	short index;
+
+	if (!tag_rebuild_checklist_shown())
+		return;
+	font_index = tag_loaded(FONT_GROUP_TAG, "ui\\small_ui");
+	if (font_index == NONE)
+		font_index = interface_get_tag_index(_interface_font_terminal);
+	if (font_index == NONE)
+		return;
+	screen_width = (short)(render.camera.viewport_bounds.x1 - render.camera.viewport_bounds.x0);
+	screen_height = (short)(render.camera.viewport_bounds.y1 - render.camera.viewport_bounds.y0);
+	if (screen_width <= 0 || screen_height <= 0)
+		return;
+	font = font_definition_get(font_index);
+	scale = (real)screen_height / 480.0f;
+	line = (short)((font->ascending_height + font->descending_height + font->leading_height) * scale + 0.5f);
+	if (line <= 0)
+		return;
+	padding = (short)(line / 2 + 1);
+	row_height = (short)(line * 2 + padding);
+	/* (as many rows as fit in nine tenths of the screen; more: those under
+	way and after them, and how many more) */
+	rows_fit = (short)((screen_height * 9 / 10 - padding * 4 - line * 3) / row_height);
+	rows_fit = (short)MAX(rows_fit, 1);
+	if (rebuild.unit_count > rows_fit)
+	{
+		for (first = 0; first < rebuild.unit_count; first++)
+		{
+			short state = rebuild.units[first].state;
+
+			if (state != _unit_done && state != _unit_skipped && state != _unit_failed)
+				break;
+		}
+		first = (short)MAX(0, MIN(first - 1, rebuild.unit_count - (rows_fit - 1)));
+	}
+	shown = (short)MIN(rebuild.unit_count - first, rebuild.unit_count > rows_fit ? rows_fit - 1 : rows_fit);
+	width = (short)(screen_width * 6 / 10);
+	height = (short)(padding * 3 + line * 2 + row_height * shown + (rebuild.unit_count > rows_fit ? line : 0));
+	panel.x0 = (short)((screen_width - width) / 2);
+	panel.x1 = (short)(panel.x0 + width);
+	panel.y0 = (short)((screen_height - height) / 2);
+	panel.y1 = (short)(panel.y0 + height);
+	draw_quad(&panel, 0xE0000000UL);
+	checklist_color(&white, 1.0f, 1.0f, 1.0f);
+	checklist_color(&grey, 0.65f, 0.65f, 0.65f);
+	checklist_color(&blue, 0.16f, 0.59f, 1.0f);
+	checklist_color(&red, 0.9f, 0.3f, 0.28f);
+	checklist_color(&gold, 1.0f, 0.84f, 0.35f);
+	bounds.x0 = (short)(panel.x0 + padding * 2);
+	bounds.x1 = (short)(panel.x1 - padding * 2);
+	bounds.y0 = (short)(panel.y0 + padding);
+	bounds.y1 = (short)(bounds.y0 + line);
+	if (working)
+		snprintf(text, sizeof(text), "Downloading %s...", rebuild.title);
+	else if (rebuild.state == _tag_rebuild_failed)
+		snprintf(text, sizeof(text), "%s could not be downloaded.", rebuild.title);
+	else if (rebuild.incomplete)
+		snprintf(text, sizeof(text), "%s is downloaded, incomplete.", rebuild.title);
+	else
+		snprintf(text, sizeof(text), "%s is downloaded.", rebuild.title);
+	checklist_text(font_index, scale, &bounds, rebuild.state == _tag_rebuild_failed ? &red :
+		rebuild.incomplete && !working ? &gold : &white, 0, text);
+	bounds.y0 = bounds.y1;
+	bounds.y1 = (short)(bounds.y0 + line);
+	if (working)
+		snprintf(text, sizeof(text), "Nothing to do but wait. A map that can't be had leaves its tags out.");
+	else if (rebuild.state == _tag_rebuild_failed)
+		snprintf(text, sizeof(text), "%s", rebuild.message);
+	else if (rebuild.incomplete)
+		snprintf(text, sizeof(text), "%d of its %d tags made: the rest's maps could not be had.", rebuild.made_count,
+			rebuild.tag_total);
+	else
+		snprintf(text, sizeof(text), "All of its %d tags made: TAG INJECTOR's DOWNLOADED PROFILES has it.",
+			rebuild.tag_total);
+	checklist_text(font_index, scale, &bounds, &grey, 0, text);
+	bounds.y0 = (short)(bounds.y1 + padding);
+	for (index = first; index < first + shown; index++)
+	{
+		struct rebuild_unit const *unit = &rebuild.units[index];
+		char status[48];
+		char detail[200];
+		char size[24] = "";
+		short percent = NONE;
+		rectangle2d row;
+		rectangle2d bar;
+		boolean bad = unit->state == _unit_failed || unit->state == _unit_skipped;
+
+		if (unit->size)
+			size_text(size, sizeof(size), unit->size);
+		switch (unit->state)
+		{
+		case _unit_waiting:
+			snprintf(status, sizeof(status), "WAITING");
+			break;
+		case _unit_downloading:
+			if (unit->percent != NONE && unit->kind != _unit_shared)
+			{
+				snprintf(status, sizeof(status), "%d%%", unit->percent);
+				percent = unit->percent;
+			}
+			else
+				snprintf(status, sizeof(status), "DOWNLOADING");
+			break;
+		case _unit_ready:
+			snprintf(status, sizeof(status), unit->kind == _unit_here ? "HERE" : "DOWNLOADED");
+			percent = 100;
+			break;
+		case _unit_extracting:
+			snprintf(status, sizeof(status), "TAKING TAGS OUT");
+			percent = 100;
+			break;
+		case _unit_done:
+			if (unit->kind == _unit_shared)
+				snprintf(status, sizeof(status), "DONE");
+			else
+				snprintf(status, sizeof(status), "DONE: %d TAG%s", unit->made, unit->made == 1 ? "" : "S");
+			percent = 100;
+			break;
+		case _unit_failed:
+			snprintf(status, sizeof(status), "FAILED");
+			percent = 100;
+			break;
+		default:
+			snprintf(status, sizeof(status), "NOT TO BE HAD");
+			break;
+		}
+		if (unit->state == _unit_failed)
+			snprintf(detail, sizeof(detail), "%s", unit->why);
+		else if (bad)
+			snprintf(detail, sizeof(detail), "%s: its %d tag%s left out", unit->detail, unit->tags,
+				unit->tags == 1 ? "" : "s");
+		else if (size[0])
+			snprintf(detail, sizeof(detail), "%s (%s)", unit->detail, size);
+		else
+			snprintf(detail, sizeof(detail), "%s", unit->detail);
+		row = bounds;
+		row.y1 = (short)(row.y0 + line);
+		checklist_text(font_index, scale, &row, bad ? &red : &white, 0, unit->title);
+		checklist_text(font_index, scale, &row, unit->state == _unit_done ? &blue : bad ? &red : &grey, 2 /* right */,
+			status);
+		row.y0 = row.y1;
+		row.y1 = (short)(row.y0 + line);
+		checklist_text(font_index, scale, &row, unit->state == _unit_failed ? &red : &grey, 0, detail);
+		/* (the bar, under the row) */
+		bar.x0 = bounds.x0;
+		bar.x1 = bounds.x1;
+		bar.y0 = (short)(row.y1 + padding / 4);
+		bar.y1 = (short)(bar.y0 + MAX(padding / 3, 2));
+		draw_quad(&bar, 0x40FFFFFFUL);
+		if (percent != NONE)
+		{
+			bar.x1 = (short)(bar.x0 + (long)(bounds.x1 - bounds.x0) * PIN(percent, 0, 100) / 100);
+			draw_quad(&bar, unit->state == _unit_failed ? 0xE0E04C47UL : 0xE02896FFUL);
+		}
+		bounds.y0 = (short)(bounds.y0 + row_height);
+	}
+	if (rebuild.unit_count > rows_fit)
+	{
+		bounds.y1 = (short)(bounds.y0 + line);
+		snprintf(text, sizeof(text), "%d of %d shown", shown, rebuild.unit_count);
+		checklist_text(font_index, scale, &bounds, &grey, 0, text);
 	}
 }

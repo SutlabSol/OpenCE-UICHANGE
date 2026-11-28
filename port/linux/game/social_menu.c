@@ -52,7 +52,9 @@ community server's answers.
 #include "social.h"
 #include "social_chat.h"
 #include "social_creator.h"
+#include "tag_injector.h"
 #include "tag_publish.h"
+#include "tag_rebuild.h"
 #include "social_menu.h"
 #include "social_sync.h"
 #include "platform_icons.h"
@@ -64,6 +66,7 @@ long halo_screen_ui_offset_current(void);
 #include "../src/p2p.h"
 #include "../src/port_config.h"
 #include "../src/server_json.h"
+#include "../src/steam_downloads.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -369,6 +372,78 @@ struct social_menu_row
 	short value;
 };
 
+/* the player card's buttons (social_menu.card_focus, card_slots): none
+(the button bar's focus), the one at its top right, a listed tag profile's
+DETAILS (published, then boosted: plus its row), and a profile's details'
+DOWNLOAD and BACK */
+enum
+{
+	SOCIAL_CARD_SLOT_NONE = 0,
+	SOCIAL_CARD_SLOT_TOP,
+	SOCIAL_CARD_SLOT_MADE = 100,
+	SOCIAL_CARD_SLOT_BOOSTED = 200,
+	SOCIAL_CARD_SLOT_DOWNLOAD = 300,
+	SOCIAL_CARD_SLOT_BACK,
+
+	/* (the most drawn at once) */
+	SOCIAL_CARD_SLOTS = 48,
+	/* (a details' maps kept of each kind) */
+	SOCIAL_CARD_DETAILS_MAPS = 8,
+};
+
+/* a button drawn on the card: where, in the card's units (for the d-pad's
+nearest) and on the screen (for a click) */
+struct social_card_slot
+{
+	short id;
+	real x0;
+	real y0;
+	real x1;
+	real y1;
+	rectangle2d screen;
+};
+
+/* a tag profile's DETAILS on a creator profile: which (its id, and its
+DETAILS's slot), what was listed of it, and what its plan (tag_rebuild.c's,
+fetched to be shown) said of its maps and tags, kept once it is let go */
+struct social_card_details
+{
+	boolean open;
+	/* (another profile was being made: its plan asked for once it is done) */
+	boolean busy;
+	/* (its plan asked for here: what came of it said, failed or made) */
+	boolean started;
+	/* (back from the Steam screen its question opened for a sign-in: the
+	question again when signed in, else said it cannot be downloaded) */
+	boolean steam_returned;
+	boolean steam_declined;
+	/* (its plan read at least once) */
+	boolean had;
+	short slot;
+	char id[40];
+	char name[64];
+	char owner[SOCIAL_MENU_NAME_SIZE];
+	long revision;
+	long downloads;
+	short map_counts[NUMBER_OF_TAG_REBUILD_MAP_KINDS];
+	char maps[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS][48];
+	short wheres[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS];
+	short tag_count;
+	/* (each category's tags; the last, those of none) */
+	short categories[NUMBER_OF_TAG_INJECTOR_CATEGORIES + 1];
+	short archive;
+	unsigned long long archive_bytes;
+	short steam;
+	short missing;
+	/* (of its tags, those to be made: stock, of maps here or to download;
+	and its stock ones) */
+	short makeable;
+	short stock;
+	/* (its maps of each where, all: _tag_rebuild_map_*) */
+	short where_counts[NUMBER_OF_TAG_REBUILD_MAP_WHERES];
+	char status[200];
+};
+
 /* ---------- globals */
 
 static struct
@@ -470,14 +545,41 @@ static struct
 	/* (the friend whose game it is) */
 	char join_name[SOCIAL_MENU_NAME_SIZE];
 	/* the card shows what the player made (CREATOR PROFILE), not their
-	service record; where its button was last drawn, and when */
+	service record */
 	boolean card_creator;
-	/* (its button has the focus: Up from the button bar, Down back) */
-	boolean card_button_focused;
-	rectangle2d card_button;
-	unsigned long card_button_drawn_at;
+	/* (its button with the focus, SOCIAL_CARD_SLOT_*: Up from the button
+	bar gives it, Down past the last gives it back; and the buttons drawn
+	last, and when) */
+	short card_focus;
+	struct social_card_slot card_slots[SOCIAL_CARD_SLOTS];
+	short card_slot_count;
+	unsigned long card_slots_drawn_at;
+	/* (a tag profile's DETAILS, in place of the creator profile) */
+	struct social_card_details card_details;
+	/* (its DOWNLOAD's question, a screen opened over this one, and its SIGN
+	IN TO STEAM's Steam screen: to be opened (menu_functions.c's
+	social_menu_steam_screen_poll); and the card and details shown again as
+	this screen is opened again, back from either: the Steam screen's, the
+	question asked again) */
+	boolean card_ask_open;
+	boolean card_steam_open;
+	struct
+	{
+		boolean pending;
+		boolean steam;
+		char code[SOCIAL_MENU_CODE_SIZE];
+		char name[SOCIAL_MENU_NAME_SIZE];
+		char id[40];
+		short slot;
+	} card_resume;
 	char answer[COMMUNITY_NET_ANSWER_MAXIMUM];
 } social_menu;
+
+static void card_details_close(void);
+static void card_focus_settle(void);
+static void card_resume(void);
+static boolean card_details_blocked(void);
+static boolean card_details_steam_sign_in(void);
 
 static char const *const social_menu_reasons[] = {
 	"SPAM", "ABUSIVE LANGUAGE", "CHEATING", "OFFENSIVE NAME", "OTHER" };
@@ -1905,6 +2007,9 @@ void social_menu_update(
 
 	social_menu_join_update(now);
 	sync_code_update(now);
+	/* (a profile's details let go once its card is left) */
+	if (social_menu.card_details.open && !social_menu_card_shown())
+		card_details_close();
 	if (!social_menu_online())
 		return;
 	if (social_menu.fetch_ticket)
@@ -2218,8 +2323,9 @@ static void player_open(
 		snprintf(player->name, sizeof(player->name), "%s", name && name[0] ? name : code);
 	}
 	social_menu.player_failed = FALSE;
+	card_details_close();
 	social_menu.card_creator = FALSE;
-	social_menu.card_button_focused = FALSE;
+	social_menu.card_focus = SOCIAL_CARD_SLOT_NONE;
 	list_open(_list_card);
 	social_menu.player_wanted = TRUE;
 }
@@ -2253,6 +2359,7 @@ void social_menu_open(
 	{
 		player_open(social_menu.opening_code, social_menu.opening_name);
 		social_menu.depth = 0;
+		card_resume();
 	}
 	else if (social_menu.opening == _social_menu_open_identity)
 	{
@@ -2674,6 +2781,11 @@ enum
 	SOCIAL_CARD_TOTALS_ROWS = 6,
 	/* (the button at its top right: CREATOR PROFILE, SERVICE RECORD) */
 	SOCIAL_CARD_BUTTON_WIDTH = 160,
+	/* (a listed tag profile's DETAILS, and a profile's details' buttons) */
+	SOCIAL_CARD_DETAILS_WIDTH = 84,
+	SOCIAL_CARD_ACTION_WIDTH = 220,
+	/* (a profile's details' map rows of each kind) */
+	SOCIAL_CARD_DETAILS_MAP_LINES = 5,
 };
 
 /* the card is drawn on the Social screen (its button shown, and the
@@ -2771,38 +2883,91 @@ static void card_pair_set(
 	va_end(arguments);
 }
 
+/* a button of the card kept for the d-pad and a click (drawn this frame) */
+static void card_slot_add(
+	struct campaign_score_panel const *panel,
+	short id,
+	real x0,
+	real y0,
+	real x1,
+	real y1)
+{
+	struct social_card_slot *slot;
+
+	if (!card_interactive || social_menu.card_slot_count >= SOCIAL_CARD_SLOTS)
+		return;
+	slot = &social_menu.card_slots[social_menu.card_slot_count++];
+	slot->id = id;
+	slot->x0 = x0;
+	slot->y0 = y0;
+	slot->x1 = x1;
+	slot->y1 = y1;
+	slot->screen.x0 = (short)(panel->left + x0 * panel->scale);
+	slot->screen.y0 = (short)(panel->top + y0 * panel->scale);
+	slot->screen.x1 = (short)(panel->left + x1 * panel->scale);
+	slot->screen.y1 = (short)(panel->top + y1 * panel->scale);
+}
+
+/* a button of the card (its slot's id), its label centred, lit while it
+has the focus; one not enabled dimmed, and not given the focus or a click */
+static void card_slot_button(
+	struct campaign_score_panel const *panel,
+	boolean draw,
+	short id,
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	char const *label,
+	boolean enabled)
+{
+	real const line = panel->line_height;
+	boolean focused = enabled && social_menu.card_focus == id;
+	real_argb_color color;
+
+	if (!draw || !card_interactive)
+		return;
+	campaign_score_panel_quad(panel, x0, y0, x1, y1, focused ? 0xC02896FF : enabled ? 0x402896FF : 0x20304060);
+	campaign_score_panel_frame(panel, x0, y0, x1, y1, focused ? 0xFFFFFFFF :
+		enabled ? CAMPAIGN_SCORE_PANEL_EDGE : CAMPAIGN_SCORE_CARD_RULE);
+	if (focused)
+		card_color(&color, 1.0f, 1.0f, 1.0f);
+	else if (enabled)
+		card_color(&color, 0.8f, 0.86f, 0.95f);
+	else
+		card_color(&color, 0.45f, 0.5f, 0.58f);
+	campaign_score_panel_text(panel, label, NULL, x0, x1, y0 + (y1 - y0 - line) / 2.0f, 1.0f,
+		_campaign_score_text_center, &color);
+	if (enabled)
+		card_slot_add(panel, id, x0, y0, x1, y1);
+}
+
 /* the card's button at its top right (right, y: its top): what A on it
-(Up from the button bar gives it the focus), or a click, turns the card to,
-lit while it has the focus; where it was drawn kept for the click
-(social_menu_card_button_hit) */
+(Up from the button bar, or the d-pad, gives it the focus), or a click,
+turns the card to */
 static void card_button(
 	struct social_card_fonts const *fonts,
 	boolean draw,
 	real right,
 	real y)
 {
-	struct campaign_score_panel const *panel = &fonts->text;
-	real const height = fonts->title.line_height;
-	real const x0 = right - SOCIAL_CARD_BUTTON_WIDTH;
-	real const line = panel->line_height;
-	boolean focused = social_menu.card_button_focused;
-	real_argb_color color;
+	card_slot_button(&fonts->text, draw, SOCIAL_CARD_SLOT_TOP, right - SOCIAL_CARD_BUTTON_WIDTH, y, right,
+		y + fonts->title.line_height, social_menu.card_creator ? "SERVICE RECORD" : "CREATOR PROFILE", TRUE);
+}
 
-	if (!draw || !card_interactive)
-		return;
-	campaign_score_panel_quad(panel, x0, y, right, y + height, focused ? 0xC02896FF : 0x402896FF);
-	campaign_score_panel_frame(panel, x0, y, right, y + height, focused ? 0xFFFFFFFF : CAMPAIGN_SCORE_PANEL_EDGE);
-	if (focused)
-		card_color(&color, 1.0f, 1.0f, 1.0f);
+/* text at most `most` characters, its end "..." when cut */
+static void card_text_cut(
+	char *text,
+	size_t size,
+	char const *from,
+	size_t most)
+{
+	size_t length = strlen(from);
+
+	if (length <= most || most < 4)
+		snprintf(text, size, "%s", from);
 	else
-		card_color(&color, 0.8f, 0.86f, 0.95f);
-	campaign_score_panel_text(panel, social_menu.card_creator ? "SERVICE RECORD" : "CREATOR PROFILE", NULL,
-		x0, right, y + (height - line) / 2.0f, 1.0f, _campaign_score_text_center, &color);
-	social_menu.card_button.x0 = (short)(panel->left + x0 * panel->scale);
-	social_menu.card_button.y0 = (short)(panel->top + y * panel->scale);
-	social_menu.card_button.x1 = (short)(panel->left + right * panel->scale);
-	social_menu.card_button.y1 = (short)(panel->top + (y + height) * panel->scale);
-	social_menu.card_button_drawn_at = system_milliseconds() | 1;
+		snprintf(text, size, "%.*s...", (int)(most - 3), from);
 }
 
 /* a column of label and value rows the width of one of the card's three
@@ -2909,12 +3074,15 @@ static real card_creator_layout(
 	y += SOCIAL_CARD_GAP;
 
 	/* the tag profiles they published and boosted (tag_publish.c), where the
-	medals are on the service record (as tall) */
+	medals are on the service record (as tall): each its name and revision,
+	how many downloaded it (or its owner, boosted), and its DETAILS */
 	{
 		short per_row = (short)MAX((right - left) / SOCIAL_CARD_MEDAL_SPACE, 1);
 		real const area = ((NUMBER_OF_CAMPAIGN_MEDALS + per_row - 1) / per_row) * (SOCIAL_CARD_MEDAL_SIZE + 4.0f);
 		real const middle = (left + right) / 2.0f;
-		short const lines = (short)MAX(area / row - 1.0f, 1.0f);
+		real const line = panel->line_height;
+		real const pitch = row + 4.0f;
+		short const lines = (short)MAX(area / pitch, 1.0f);
 		short kind;
 
 		tag_publish_player_want(player->code);
@@ -2943,21 +3111,614 @@ static real card_creator_layout(
 			}
 			for (index = 0; index < count && index < lines; index++)
 			{
+				real const button = x1 - SOCIAL_CARD_DETAILS_WIDTH;
+				real const top = y + pitch * index;
 				char const *name;
 				char const *owner;
 				long revision;
+				long downloads;
+				char label[96];
+				char cut[48];
 				char value[48];
 
 				if (!tag_publish_player_entry(kind != 0, index, &name, &owner, &revision))
 					break;
+				downloads = tag_publish_player_entry_downloads(kind != 0, index);
+				card_text_cut(cut, sizeof(cut), name, kind ? 18 : 22);
+				snprintf(label, sizeof(label), "%s (REV %ld)", cut, revision);
 				if (kind)
-					snprintf(value, sizeof(value), "BY %.20s", owner);
+				{
+					card_text_cut(cut, sizeof(cut), owner, 14);
+					snprintf(value, sizeof(value), "BY %s", cut);
+				}
 				else
-					snprintf(value, sizeof(value), "REV %ld", revision);
-				card_pair(panel, TRUE, x0, x1, y + row * index, name, value, FALSE);
+					snprintf(value, sizeof(value), "%ld DOWNLOAD%s", downloads, downloads == 1 ? "" : "S");
+				card_pair(panel, TRUE, x0, button - 10.0f, top, label, value, FALSE);
+				card_slot_button(panel, TRUE, (short)((kind ? SOCIAL_CARD_SLOT_BOOSTED : SOCIAL_CARD_SLOT_MADE) + index),
+					button, top - 2.0f, x1, top + line + 2.0f, "DETAILS", TRUE);
 			}
 		}
 		y += area;
+	}
+	return y;
+}
+
+/* ---------- a tag profile's DETAILS
+
+in place of the creator profile: the maps its tags come from (Custom
+Edition's, MCC's and the stock game's) and where each is, its tags of each
+category, and DOWNLOAD, which says how many maps are missing and asks
+whether those downloaded for it are kept, then makes it again from its maps
+(tag_rebuild.c, whose plan is fetched to be shown) as a downloaded profile */
+
+/* port/linux/src/port_tag_profiles.c's (port_tag_profiles.h) */
+long port_tag_profiles_count(void);
+char const *port_tag_profiles_id(long profile);
+long port_tag_profiles_revision(long profile);
+int port_tag_profiles_downloaded(long profile);
+long port_tag_profiles_tag_count(long profile);
+
+/* what this machine has of the profile */
+enum
+{
+	_card_local_none,
+	/* (the player's own: made here, or made again from its maps) */
+	_card_local_own,
+	_card_local_current,
+	/* (a downloaded one of an older revision: an update, into it) */
+	_card_local_older,
+	/* (a downloaded one made without some of its tags: their maps were not
+	to be had. Made again, into it) */
+	_card_local_incomplete,
+};
+
+static short card_details_local(
+	long *into)
+{
+	struct social_card_details const *details = &social_menu.card_details;
+	long profile;
+
+	*into = NONE;
+	for (profile = 0; details->id[0] && profile < port_tag_profiles_count(); profile++)
+	{
+		if (strcmp(port_tag_profiles_id(profile), details->id))
+			continue;
+		if (!port_tag_profiles_downloaded(profile))
+			return _card_local_own;
+		*into = profile;
+		if (port_tag_profiles_revision(profile) < details->revision)
+			return _card_local_older;
+		return details->had && port_tag_profiles_tag_count(profile) < details->tag_count ? _card_local_incomplete :
+			_card_local_current;
+	}
+	return _card_local_none;
+}
+
+static boolean card_rebuild_working(
+	void)
+{
+	short state = tag_rebuild_state();
+
+	return state == _tag_rebuild_downloading || state == _tag_rebuild_extracting;
+}
+
+/* its plan asked for (tag_rebuild_start), unless it is being made, or
+another is (asked for once that is done) */
+static void card_details_plan(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	long into;
+
+	details->busy = FALSE;
+	if (!strcmp(tag_rebuild_id(), details->id))
+		return;
+	if (card_rebuild_working())
+	{
+		details->busy = TRUE;
+		snprintf(details->status, sizeof(details->status), "Another tag profile is being made: its details come once "
+			"it is done.");
+		return;
+	}
+	card_details_local(&into);
+	tag_rebuild_cancel();
+	/* (its plan's: what comes of it said, failed or made) */
+	details->started = tag_rebuild_start(details->id, into);
+	if (!details->started)
+		snprintf(details->status, sizeof(details->status), "Its details cannot be asked for now (offline?).");
+}
+
+static boolean card_details_open(
+	short slot)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	boolean boosted = slot >= SOCIAL_CARD_SLOT_BOOSTED;
+	short index = (short)(slot - (boosted ? SOCIAL_CARD_SLOT_BOOSTED : SOCIAL_CARD_SLOT_MADE));
+	char const *name;
+	char const *owner;
+	long revision;
+
+	if (!tag_publish_player_entry(boosted, index, &name, &owner, &revision))
+		return FALSE;
+	card_details_close();
+	csmemset(details, 0, sizeof(*details));
+	details->open = TRUE;
+	details->slot = slot;
+	snprintf(details->id, sizeof(details->id), "%s", tag_publish_player_entry_id(boosted, index));
+	snprintf(details->name, sizeof(details->name), "%s", name);
+	snprintf(details->owner, sizeof(details->owner), "%s", owner);
+	details->revision = revision;
+	details->downloads = tag_publish_player_entry_downloads(boosted, index);
+	card_details_plan();
+	if (social_menu.card_focus != SOCIAL_CARD_SLOT_NONE)
+		social_menu.card_focus = SOCIAL_CARD_SLOT_DOWNLOAD;
+	return TRUE;
+}
+
+/* its plan let go (one being made goes on), the focus back on its DETAILS */
+static void card_details_close(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+
+	if (!details->open)
+		return;
+	/* (its plan kept for a screen opened over this one: its question, the
+	Steam screen, which come back to it) */
+	if (!strcmp(tag_rebuild_id(), details->id) && !card_rebuild_working() &&
+		!(social_menu.card_resume.pending && !strcmp(social_menu.card_resume.id, details->id)))
+		tag_rebuild_cancel();
+	if (social_menu.card_focus != SOCIAL_CARD_SLOT_NONE)
+		social_menu.card_focus = details->slot;
+	details->open = FALSE;
+}
+
+/* the card and these details to be shown again as the screen is opened
+again (back from a screen opened over it: steam, the Steam screen's) */
+static void card_resume_arm(
+	boolean steam)
+{
+	struct social_card_details const *details = &social_menu.card_details;
+	struct social_menu_player const *player = &social_menu.player;
+
+	social_menu.card_resume.pending = TRUE;
+	social_menu.card_resume.steam = steam;
+	snprintf(social_menu.card_resume.code, sizeof(social_menu.card_resume.code), "%s", player->code);
+	snprintf(social_menu.card_resume.name, sizeof(social_menu.card_resume.name), "%s", player->name);
+	snprintf(social_menu.card_resume.id, sizeof(social_menu.card_resume.id), "%s", details->id);
+	social_menu.card_resume.slot = details->slot;
+	social_menu.opening = _social_menu_open_player;
+	snprintf(social_menu.opening_code, sizeof(social_menu.opening_code), "%s", player->code);
+	snprintf(social_menu.opening_name, sizeof(social_menu.opening_name), "%s", player->name);
+}
+
+/* DOWNLOAD: its question (a screen over this one: what is missing, and
+whether the maps downloaded are kept; or a Steam sign-in asked for), whose
+answer makes it; its plan asked for again when it failed */
+static boolean card_details_download(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	long into;
+	short local = card_details_local(&into);
+
+	if (local == _card_local_own || local == _card_local_current)
+		return FALSE;
+	if (card_details_blocked())
+		return FALSE;
+	if (strcmp(tag_rebuild_id(), details->id))
+	{
+		if (card_rebuild_working())
+			return FALSE;
+		card_details_plan();
+		return TRUE;
+	}
+	if (tag_rebuild_state() != _tag_rebuild_planned)
+		return FALSE;
+	details->steam_declined = FALSE;
+	card_resume_arm(FALSE);
+	social_menu.card_ask_open = TRUE;
+	return TRUE;
+}
+
+/* (each frame drawn) what its plan says now kept; its downloads as listed */
+static void card_details_update(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	boolean boosted = details->slot >= SOCIAL_CARD_SLOT_BOOSTED;
+	short index = (short)(details->slot - (boosted ? SOCIAL_CARD_SLOT_BOOSTED : SOCIAL_CARD_SLOT_MADE));
+	char const *name;
+	char const *owner;
+	long revision;
+	short kind;
+	short tag;
+
+	if (!strcmp(tag_publish_player_entry_id(boosted, index), details->id))
+		details->downloads = tag_publish_player_entry_downloads(boosted, index);
+	if (details->busy && !card_rebuild_working())
+		card_details_plan();
+	if (strcmp(tag_rebuild_id(), details->id))
+	{
+		/* (its plan asked for here, done or failed: its job let go, its word
+		kept) */
+		if (details->started && tag_rebuild_state() == _tag_rebuild_done)
+			tag_rebuild_status(details->status, sizeof(details->status));
+		else if (details->started && tag_rebuild_state() == _tag_rebuild_failed)
+		{
+			tag_rebuild_status(details->status, sizeof(details->status));
+			details->started = FALSE;
+		}
+		return;
+	}
+	tag_rebuild_status(details->status, sizeof(details->status));
+	if (!tag_rebuild_profile(&name, &owner, &revision))
+		return;
+	details->had = TRUE;
+	for (kind = 0; kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
+	{
+		details->map_counts[kind] = tag_rebuild_map_count(kind);
+		for (index = 0; index < details->map_counts[kind] && index < SOCIAL_CARD_DETAILS_MAPS; index++)
+		{
+			char const *map;
+
+			if (tag_rebuild_map(kind, index, &map, &details->wheres[kind][index]))
+				snprintf(details->maps[kind][index], sizeof(details->maps[kind][index]), "%s", map);
+		}
+	}
+	csmemset(details->where_counts, 0, sizeof(details->where_counts));
+	for (kind = 0; kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
+	{
+		for (index = 0; index < details->map_counts[kind]; index++)
+		{
+			char const *map;
+			short where;
+
+			if (tag_rebuild_map(kind, index, &map, &where) && where >= 0 && where < NUMBER_OF_TAG_REBUILD_MAP_WHERES)
+				details->where_counts[where]++;
+		}
+	}
+	details->tag_count = tag_rebuild_tag_count();
+	details->makeable = tag_rebuild_makeable();
+	details->stock = 0;
+	csmemset(details->categories, 0, sizeof(details->categories));
+	for (tag = 0; tag < details->tag_count; tag++)
+	{
+		unsigned long group = tag_rebuild_tag_group(tag);
+		short category;
+
+		details->stock += tag_rebuild_tag_stock(tag);
+
+		for (category = 0; category < NUMBER_OF_TAG_INJECTOR_CATEGORIES; category++)
+		{
+			if (tag_injector_group_in_category(group, category))
+				break;
+		}
+		details->categories[category]++;
+	}
+	tag_rebuild_missing(&details->archive, &details->archive_bytes, &details->steam, &details->missing);
+	/* (back from the Steam screen: signed in, its question again; else it
+	cannot be downloaded, and said) */
+	if (details->steam_returned && tag_rebuild_state() == _tag_rebuild_planned)
+	{
+		details->steam_returned = FALSE;
+		details->steam_declined = details->steam && !steam_downloads_signed_in();
+		if (!details->steam_declined)
+		{
+			card_resume_arm(FALSE);
+			social_menu.card_ask_open = TRUE;
+		}
+	}
+}
+
+/* whether it can be downloaded at all: not when its MCC maps' Workshop
+items need Steam and this build cannot reach it, nor when nothing but its
+stock tags could be made */
+static boolean card_details_blocked(
+	void)
+{
+	struct social_card_details const *details = &social_menu.card_details;
+
+	if (!details->had)
+		return FALSE;
+	if (details->where_counts[_tag_rebuild_map_workshop] && !steam_downloads_supported())
+		return TRUE;
+	return details->makeable <= details->stock && details->tag_count > details->stock;
+}
+
+/* (back on the Social screen from the Steam screen its SIGN IN TO STEAM
+opened) the card's creator profile and the profile's details again */
+static void card_resume(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	boolean boosted = social_menu.card_resume.slot >= SOCIAL_CARD_SLOT_BOOSTED;
+	short index = (short)(social_menu.card_resume.slot -
+		(boosted ? SOCIAL_CARD_SLOT_BOOSTED : SOCIAL_CARD_SLOT_MADE));
+
+	if (!social_menu.card_resume.pending)
+		return;
+	social_menu.card_resume.pending = FALSE;
+	if (strcmp(social_menu.player.code, social_menu.card_resume.code))
+		return;
+	social_menu.card_creator = TRUE;
+	if (strcmp(tag_publish_player_entry_id(boosted, index), social_menu.card_resume.id) ||
+		!card_details_open(social_menu.card_resume.slot))
+		return;
+	details->steam_returned = social_menu.card_resume.steam;
+	social_menu.card_focus = SOCIAL_CARD_SLOT_DOWNLOAD;
+}
+
+/* SIGN IN TO STEAM (its question's): the Steam screen opened over this
+one once it is back, the card and its details shown again once that is left
+(card_resume_arm, as it is opened: social_menu_take_steam_open) */
+static boolean card_details_steam_sign_in(
+	void)
+{
+	if (!steam_downloads_supported())
+		return FALSE;
+	card_resume_arm(FALSE);
+	social_menu.card_steam_open = TRUE;
+	return TRUE;
+}
+
+/* a map's row: its name, and where it is (coloured) */
+static void card_details_map_row(
+	struct campaign_score_panel const *panel,
+	real x0,
+	real x1,
+	real y,
+	char const *name,
+	short where)
+{
+	real_argb_color color;
+	char cut[40];
+	char const *state = "...";
+
+	card_text_cut(cut, sizeof(cut), name, 20);
+	card_color(&color, 0.85f, 0.88f, 0.95f);
+	campaign_score_panel_text(panel, cut, NULL, x0, x1, y, 1.0f, _campaign_score_text_left, &color);
+	switch (where)
+	{
+	case _tag_rebuild_map_here:
+		state = "HERE";
+		card_color(&color, 0.5f, 0.9f, 0.55f);
+		break;
+	case _tag_rebuild_map_archive:
+		state = "DOWNLOAD";
+		card_color(&color, 1.0f, 0.84f, 0.35f);
+		break;
+	case _tag_rebuild_map_steam:
+		state = "STEAM";
+		card_color(&color, 1.0f, 0.84f, 0.35f);
+		break;
+	case _tag_rebuild_map_workshop:
+		state = steam_downloads_supported() ? "NO ITEM" : "NO STEAM";
+		card_color(&color, 1.0f, 0.45f, 0.4f);
+		break;
+	case _tag_rebuild_map_missing:
+		state = "NOT IN ARCHIVE";
+		card_color(&color, 1.0f, 0.45f, 0.4f);
+		break;
+	case _tag_rebuild_map_failed:
+		state = "FAILED";
+		card_color(&color, 1.0f, 0.45f, 0.4f);
+		break;
+	case _tag_rebuild_map_no_archive:
+		state = "MISSING";
+		card_color(&color, 1.0f, 0.45f, 0.4f);
+		break;
+	default:
+		card_color(&color, 0.6f, 0.66f, 0.75f);
+		break;
+	}
+	campaign_score_panel_text(panel, state, NULL, x0, x1, y, 1.0f, _campaign_score_text_right, &color);
+}
+
+/* the details, where the creator profile was: its bottom */
+static real card_details_layout(
+	struct campaign_score_panel const *panel,
+	boolean draw,
+	real left,
+	real right,
+	real third,
+	real row,
+	real y)
+{
+	static char const *const kind_names[NUMBER_OF_TAG_REBUILD_MAP_KINDS] = { "CUSTOM EDITION", "MCC", "STOCK" };
+	struct social_card_details *details = &social_menu.card_details;
+	real const line = panel->line_height;
+	real const middle = (left + right) / 2.0f;
+	real_argb_color color;
+	char text[256];
+	char cut[48];
+	long into;
+	short local = card_details_local(&into);
+	short kind;
+	short index;
+
+	if (draw)
+		card_details_update();
+
+	/* its name and revision, whose, how many downloaded it, and what this
+	machine has of it */
+	if (draw)
+	{
+		card_text_cut(cut, sizeof(cut), details->name, 40);
+		card_color(&color, 0.95f, 0.95f, 0.95f);
+		campaign_score_panel_text(panel, cut, NULL, left, right, y, 1.0f, _campaign_score_text_left, &color);
+		snprintf(text, sizeof(text), "%ld DOWNLOAD%s", details->downloads, details->downloads == 1 ? "" : "S");
+		card_color(&color, 1.0f, 0.84f, 0.35f);
+		campaign_score_panel_text(panel, text, NULL, left, right, y, 1.0f, _campaign_score_text_right, &color);
+		card_text_cut(cut, sizeof(cut), details->owner, 24);
+		snprintf(text, sizeof(text), "REVISION %ld, BY %s", details->revision, cut);
+		card_color(&color, 0.6f, 0.66f, 0.75f);
+		campaign_score_panel_text(panel, text, NULL, left, right, y + row, 1.0f, _campaign_score_text_left, &color);
+		if (local == _card_local_incomplete)
+			snprintf(text, sizeof(text), "DOWNLOADED WITHOUT SOME OF ITS TAGS (%ld OF %d)",
+				port_tag_profiles_tag_count(into), details->tag_count);
+		else
+			snprintf(text, sizeof(text), "%s", local == _card_local_own ? "YOURS: TAG PROFILES HAS IT" :
+				local == _card_local_current ? "DOWNLOADED" : local == _card_local_older ?
+				"AN OLDER REVISION DOWNLOADED" : "NOT DOWNLOADED");
+		campaign_score_panel_text(panel, text, NULL, left, right, y + row, 1.0f, _campaign_score_text_right, &color);
+	}
+	y += row * 2.0f + 2.0f;
+	if (draw)
+		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
+	y += SOCIAL_CARD_GAP;
+
+	/* its maps, of each kind */
+	for (kind = 0; draw && kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
+	{
+		real const x0 = left + (third + SOCIAL_CARD_HALF_GAP) * kind;
+		real const x1 = x0 + third;
+		short count = details->map_counts[kind];
+		short shown = (short)MIN(count, SOCIAL_CARD_DETAILS_MAP_LINES);
+
+		snprintf(text, sizeof(text), "%s MAPS (%d)", kind_names[kind], count);
+		card_color(&color, 0.95f, 0.95f, 0.95f);
+		campaign_score_panel_text(panel, details->had ? text : kind_names[kind], NULL, x0, x1, y, 1.0f,
+			_campaign_score_text_center, &color);
+		if (!details->had || !count)
+		{
+			card_color(&color, 0.6f, 0.66f, 0.75f);
+			campaign_score_panel_text(panel, details->had ? "NONE" : "...", NULL, x0, x1, y + row + 2.0f, 1.0f,
+				_campaign_score_text_left, &color);
+			continue;
+		}
+		/* (more than fit: the last line says how many more) */
+		if (count > SOCIAL_CARD_DETAILS_MAP_LINES)
+			shown--;
+		for (index = 0; index < shown && index < SOCIAL_CARD_DETAILS_MAPS; index++)
+			card_details_map_row(panel, x0, x1, y + row * (index + 1) + 2.0f, details->maps[kind][index],
+				details->wheres[kind][index]);
+		if (count > shown)
+		{
+			snprintf(text, sizeof(text), "AND %d MORE", count - shown);
+			card_color(&color, 0.6f, 0.66f, 0.75f);
+			campaign_score_panel_text(panel, text, NULL, x0, x1, y + row * (shown + 1) + 2.0f, 1.0f,
+				_campaign_score_text_left, &color);
+		}
+	}
+	if (draw)
+	{
+		real const bottom = y + row * (SOCIAL_CARD_DETAILS_MAP_LINES + 1);
+		real const gap = SOCIAL_CARD_HALF_GAP / 2.0f;
+
+		campaign_score_panel_quad(panel, left + third + gap, y, left + third + gap + 1.0f, bottom,
+			CAMPAIGN_SCORE_CARD_RULE);
+		campaign_score_panel_quad(panel, left + third * 2.0f + SOCIAL_CARD_HALF_GAP + gap, y,
+			left + third * 2.0f + SOCIAL_CARD_HALF_GAP + gap + 1.0f, bottom, CAMPAIGN_SCORE_CARD_RULE);
+	}
+	y += row * (SOCIAL_CARD_DETAILS_MAP_LINES + 1) + 2.0f + SOCIAL_CARD_GAP - 4.0f;
+	if (draw)
+		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
+	y += SOCIAL_CARD_GAP;
+
+	/* its tags, of each category (four a row, two rows) */
+	if (draw)
+	{
+		real const quarter = (right - left - SOCIAL_CARD_HALF_GAP * 3.0f) / 4.0f;
+		short cell = 0;
+		short category;
+
+		snprintf(text, sizeof(text), "TAGS (%d)", details->tag_count);
+		card_color(&color, 0.95f, 0.95f, 0.95f);
+		campaign_score_panel_text(panel, details->had ? text : "TAGS", NULL, left, right, y, 1.0f,
+			_campaign_score_text_left, &color);
+		for (category = 0; details->had && category <= NUMBER_OF_TAG_INJECTOR_CATEGORIES && cell < 8; category++)
+		{
+			real x0 = left + (quarter + SOCIAL_CARD_HALF_GAP) * (cell % 4);
+			char value[16];
+
+			if (!details->categories[category])
+				continue;
+			snprintf(value, sizeof(value), "%d", details->categories[category]);
+			card_pair(panel, TRUE, x0, x0 + quarter, y + row * (1 + cell / 4) + 2.0f,
+				category < NUMBER_OF_TAG_INJECTOR_CATEGORIES ? tag_injector_category_name(category) : "OTHER", value,
+				FALSE);
+			cell++;
+		}
+	}
+	y += row * 3.0f + 2.0f + SOCIAL_CARD_GAP - 4.0f;
+	if (draw)
+		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
+	y += SOCIAL_CARD_GAP;
+
+	/* what it is doing, and why its maps are missing and what to do (what
+	is missing and where from, and the maps' KEEP, its DOWNLOAD's question
+	says: a screen of its own) */
+	if (draw)
+	{
+		boolean warning = details->steam_declined;
+		char second[160] = "";
+
+		if (details->steam_declined)
+		{
+			snprintf(text, sizeof(text), "NOT SIGNED IN TO STEAM: THIS TAG PROFILE CAN'T BE DOWNLOADED.");
+			snprintf(second, sizeof(second), "ITS MCC MAPS COME FROM THE STEAM WORKSHOP. DOWNLOAD ASKS AGAIN.");
+		}
+		else
+		{
+			snprintf(text, sizeof(text), "%s", details->status);
+			upper_text(text);
+			if (details->where_counts[_tag_rebuild_map_failed])
+				snprintf(second, sizeof(second), "FAILED: %d MAP%s COULD NOT BE DOWNLOADED (DEBUG.TXT SAYS WHY).",
+					details->where_counts[_tag_rebuild_map_failed],
+					details->where_counts[_tag_rebuild_map_failed] == 1 ? "" : "S");
+			else if (details->where_counts[_tag_rebuild_map_workshop] && !steam_downloads_supported())
+				snprintf(second, sizeof(second), "THIS BUILD CAN'T REACH STEAM: ITS MCC MAPS CAN'T BE DOWNLOADED HERE.");
+			else if (details->where_counts[_tag_rebuild_map_no_archive])
+				snprintf(second, sizeof(second), "THIS BUILD HAS NO MAP ARCHIVE: ADD ITS MAPS TO CUSTOM_MAPS.");
+			else if (details->where_counts[_tag_rebuild_map_steam] && !steam_downloads_signed_in())
+				snprintf(second, sizeof(second), "ITS MCC MAPS COME FROM THE STEAM WORKSHOP: A SIGN-IN IS ASKED FOR.");
+			else if (details->where_counts[_tag_rebuild_map_missing])
+				snprintf(second, sizeof(second), "NOT IN ARCHIVE: THE MAP ARCHIVE HAS NO COPY OF THAT MAP.");
+			else if (details->where_counts[_tag_rebuild_map_workshop])
+				snprintf(second, sizeof(second), "NO ITEM: NO STEAM WORKSHOP ITEM IS KNOWN FOR THAT MCC MAP.");
+		}
+		card_color(&color, warning ? 1.0f : 0.6f, warning ? 0.84f : 0.66f, warning ? 0.35f : 0.75f);
+		campaign_score_panel_text(panel, text, NULL, left, right, y, 1.0f, _campaign_score_text_center, &color);
+		if (second[0])
+		{
+			card_color(&color, 0.85f, 0.88f, 0.95f);
+			campaign_score_panel_text(panel, second, NULL, left, right, y + row, 1.0f, _campaign_score_text_center,
+				&color);
+		}
+	}
+	y += row * 2.0f + 2.0f;
+
+	/* DOWNLOAD (its question a screen of its own) and BACK */
+	{
+		short state = tag_rebuild_state();
+		boolean ours = !strcmp(tag_rebuild_id(), details->id);
+		real const width = SOCIAL_CARD_ACTION_WIDTH;
+		real x0 = middle - (width * 2.0f + SOCIAL_CARD_HALF_GAP) / 2.0f;
+		real const y1 = y + line + 8.0f;
+		char const *label;
+		boolean enabled = FALSE;
+
+		if (local == _card_local_own)
+			label = "YOU HAVE IT";
+		else if (local == _card_local_current)
+			label = "DOWNLOADED";
+		else if (card_details_blocked())
+			label = details->where_counts[_tag_rebuild_map_workshop] && !steam_downloads_supported() ? "NEEDS STEAM" :
+				"NO MAPS TO BE HAD";
+		else if (ours && (state == _tag_rebuild_downloading || state == _tag_rebuild_extracting))
+			label = "DOWNLOADING...";
+		else if (ours && state == _tag_rebuild_planned)
+			label = local == _card_local_older ? "UPDATE" : local == _card_local_incomplete ? "DOWNLOAD THE REST" :
+				"DOWNLOAD", enabled = TRUE;
+		else if (!ours && !details->busy && !card_rebuild_working())
+			label = "TRY AGAIN", enabled = TRUE;
+		else
+			label = "DOWNLOAD";
+		card_slot_button(panel, draw, SOCIAL_CARD_SLOT_DOWNLOAD, x0, y, x0 + width, y1, label, enabled);
+		x0 += width + SOCIAL_CARD_HALF_GAP;
+		card_slot_button(panel, draw, SOCIAL_CARD_SLOT_BACK, x0, y, x0 + width, y1, "BACK", TRUE);
+		y = y1 + 4.0f;
 	}
 	return y;
 }
@@ -3072,7 +3833,10 @@ static real card_layout(
 
 	/* (what they made, in place of all that follows) */
 	if (card_interactive && social_menu.card_creator)
-		return card_creator_layout(panel, draw, self, left, right, third, row, y) + SOCIAL_CARD_PADDING - 4.0f;
+	{
+		return (social_menu.card_details.open ? card_details_layout(panel, draw, left, right, third, row, y) :
+			card_creator_layout(panel, draw, self, left, right, third, row, y)) + SOCIAL_CARD_PADDING - 4.0f;
+	}
 
 	/* the totals: multiplayer's, the campaign's and Firefight's */
 	{
@@ -3273,7 +4037,14 @@ static short card_draw(
 	fonts.title.width = fonts.text.width;
 	campaign_score_panel_quad(&fonts.text, 0.0f, 0.0f, fonts.text.width, height, CAMPAIGN_SCORE_CARD_FILL);
 	campaign_score_panel_frame(&fonts.text, 0.0f, 0.0f, fonts.text.width, height, CAMPAIGN_SCORE_PANEL_EDGE);
+	if (interactive)
+		social_menu.card_slot_count = 0;
 	card_layout(&fonts, TRUE);
+	if (interactive)
+	{
+		social_menu.card_slots_drawn_at = system_milliseconds() | 1;
+		card_focus_settle();
+	}
 	return (short)(y0 + height * scale);
 }
 
@@ -3313,39 +4084,264 @@ boolean social_menu_card_shown(
 	return social_menu.open && social_menu.list == _list_card;
 }
 
+/* a button's press: the card turned, a profile's DETAILS opened, its
+DOWNLOAD, KEEP or BACK */
+static boolean card_press(
+	short id)
+{
+	if (!social_menu_card_shown() || !social_menu.player.had || id == SOCIAL_CARD_SLOT_NONE)
+		return FALSE;
+	if (id == SOCIAL_CARD_SLOT_TOP)
+	{
+		card_details_close();
+		if (social_menu.card_focus != SOCIAL_CARD_SLOT_NONE)
+			social_menu.card_focus = SOCIAL_CARD_SLOT_TOP;
+		social_menu.card_creator = !social_menu.card_creator;
+		return TRUE;
+	}
+	if (id >= SOCIAL_CARD_SLOT_MADE && id < SOCIAL_CARD_SLOT_DOWNLOAD)
+		return social_menu.card_creator && card_details_open(id);
+	if (!social_menu.card_details.open)
+		return FALSE;
+	switch (id)
+	{
+	case SOCIAL_CARD_SLOT_DOWNLOAD:
+		return card_details_download();
+	case SOCIAL_CARD_SLOT_BACK:
+		return social_menu_card_back();
+	}
+	return FALSE;
+}
+
+static short card_slot_find(
+	short id)
+{
+	short index;
+
+	for (index = 0; index < social_menu.card_slot_count; index++)
+	{
+		if (social_menu.card_slots[index].id == id)
+			return index;
+	}
+	return NONE;
+}
+
+/* (once drawn) the focus on a button no longer drawn: a profile's details'
+BACK, else the top's */
+static void card_focus_settle(
+	void)
+{
+	if (social_menu.card_focus == SOCIAL_CARD_SLOT_NONE || card_slot_find(social_menu.card_focus) != NONE)
+		return;
+	social_menu.card_focus = card_slot_find(SOCIAL_CARD_SLOT_BACK) != NONE ? SOCIAL_CARD_SLOT_BACK :
+		SOCIAL_CARD_SLOT_TOP;
+}
+
+/* the button nearest the one given that way (across or down: -1 or 1),
+NONE for none */
+static short card_slot_toward(
+	short from,
+	short across,
+	short down)
+{
+	struct social_card_slot const *slot = &social_menu.card_slots[from];
+	real const x = (slot->x0 + slot->x1) / 2.0f;
+	real const y = (slot->y0 + slot->y1) / 2.0f;
+	short best = NONE;
+	real best_score = 0.0f;
+	short index;
+
+	for (index = 0; index < social_menu.card_slot_count; index++)
+	{
+		struct social_card_slot const *other = &social_menu.card_slots[index];
+		real const dx = (other->x0 + other->x1) / 2.0f - x;
+		real const dy = (other->y0 + other->y1) / 2.0f - y;
+		real const along = down ? dy * down : dx * across;
+		real const aside = down ? (dx < 0.0f ? -dx : dx) : (dy < 0.0f ? -dy : dy);
+		real score;
+
+		if (index == from || along <= 1.0f)
+			continue;
+		/* (one in line before one nearer aside: a column's next row, not
+		the other column's) */
+		score = along + aside * 3.0f;
+		if (best == NONE || score < best_score)
+		{
+			best = index;
+			best_score = score;
+		}
+	}
+	return best;
+}
+
 boolean social_menu_card_creator_toggle(
 	void)
 {
-	if (!social_menu_card_shown() || !social_menu.player.had)
-		return FALSE;
-	social_menu.card_creator = !social_menu.card_creator;
-	return TRUE;
+	return card_press(SOCIAL_CARD_SLOT_TOP);
 }
 
 boolean social_menu_card_button_focused(
 	void)
 {
-	return social_menu.card_button_focused && social_menu_card_shown() && social_menu.player.had;
+	return social_menu.card_focus != SOCIAL_CARD_SLOT_NONE && social_menu_card_shown() && social_menu.player.had;
 }
 
 boolean social_menu_card_button_focus(
 	boolean focused)
 {
-	if (focused && (!social_menu_card_shown() || !social_menu.player.had))
+	short index;
+	short entry = NONE;
+
+	if (!focused)
+	{
+		social_menu.card_focus = SOCIAL_CARD_SLOT_NONE;
+		return TRUE;
+	}
+	if (!social_menu_card_shown() || !social_menu.player.had)
 		return FALSE;
-	social_menu.card_button_focused = focused;
+	/* (from the button bar below: the lowest drawn, the leftmost of those) */
+	for (index = 0; index < social_menu.card_slot_count; index++)
+	{
+		struct social_card_slot const *slot = &social_menu.card_slots[index];
+
+		if (entry == NONE || slot->y1 > social_menu.card_slots[entry].y1 + 1.0f ||
+			(slot->y1 > social_menu.card_slots[entry].y1 - 1.0f && slot->x0 < social_menu.card_slots[entry].x0))
+			entry = index;
+	}
+	social_menu.card_focus = entry != NONE ? social_menu.card_slots[entry].id : SOCIAL_CARD_SLOT_TOP;
 	return TRUE;
 }
 
-boolean social_menu_card_button_hit(
+boolean social_menu_card_focus_move(
+	short across,
+	short down)
+{
+	short from = card_slot_find(social_menu.card_focus);
+	short to;
+
+	if (!social_menu_card_button_focused())
+		return FALSE;
+	to = from != NONE ? card_slot_toward(from, across, down) : NONE;
+	if (to != NONE)
+	{
+		social_menu.card_focus = social_menu.card_slots[to].id;
+		return TRUE;
+	}
+	/* (Down past the lowest: back to the button bar) */
+	if (down > 0)
+	{
+		social_menu.card_focus = SOCIAL_CARD_SLOT_NONE;
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/* (a press this soon after the last is the same one: Enter is both A and
+START, two events in one frame) */
+static boolean card_press_debounced(
+	void)
+{
+	static unsigned long pressed_at;
+	unsigned long now = system_milliseconds();
+	boolean same = pressed_at && now - pressed_at < 250;
+
+	pressed_at = now | 1;
+	return same;
+}
+
+boolean social_menu_card_press(
+	void)
+{
+	if (!social_menu_card_button_focused())
+		return FALSE;
+	if (card_press_debounced())
+		return TRUE;
+	return card_press(social_menu.card_focus);
+}
+
+boolean social_menu_card_back(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+
+	if (!social_menu_card_shown() || !details->open)
+		return FALSE;
+	card_details_close();
+	return TRUE;
+}
+
+boolean social_menu_take_steam_open(
+	void)
+{
+	boolean wanted = social_menu.card_steam_open;
+
+	social_menu.card_steam_open = FALSE;
+	/* (back from it: the card, the details, and the question again once
+	signed in) */
+	if (wanted)
+	{
+		social_menu.card_resume.pending = TRUE;
+		social_menu.card_resume.steam = TRUE;
+		social_menu.opening = _social_menu_open_player;
+		snprintf(social_menu.opening_code, sizeof(social_menu.opening_code), "%s", social_menu.card_resume.code);
+		snprintf(social_menu.opening_name, sizeof(social_menu.opening_name), "%s", social_menu.card_resume.name);
+	}
+	return wanted;
+}
+
+boolean social_menu_take_download_ask(
+	void)
+{
+	boolean wanted = social_menu.card_ask_open;
+
+	social_menu.card_ask_open = FALSE;
+	return wanted;
+}
+
+boolean social_menu_download_answer(
+	short answer)
+{
+	switch (answer)
+	{
+	case _social_download_keep:
+	case _social_download_delete:
+		tag_rebuild_keep_maps_set(answer == _social_download_keep);
+		return tag_rebuild_confirm();
+	case _social_download_start:
+		return tag_rebuild_confirm();
+	case _social_download_steam:
+		return card_details_steam_sign_in();
+	}
+	return FALSE;
+}
+
+boolean social_menu_card_click(
 	short x,
 	short y)
 {
-	rectangle2d const *button = &social_menu.card_button;
+	short index;
 
-	return social_menu_card_shown() && social_menu.player.had && social_menu.card_button_drawn_at &&
-		(long)(system_milliseconds() - social_menu.card_button_drawn_at) < 500 &&
-		x >= button->x0 && x < button->x1 && y >= button->y0 && y < button->y1;
+	if (!social_menu_card_shown() || !social_menu.player.had || !social_menu.card_slots_drawn_at ||
+		(long)(system_milliseconds() - social_menu.card_slots_drawn_at) >= 500)
+		return FALSE;
+	for (index = 0; index < social_menu.card_slot_count; index++)
+	{
+		rectangle2d const *button = &social_menu.card_slots[index].screen;
+
+		if (x >= button->x0 && x < button->x1 && y >= button->y0 && y < button->y1)
+		{
+			short id = social_menu.card_slots[index].id;
+
+			if (!card_press_debounced())
+				card_press(id);
+			return TRUE;
+		}
+	}
+	/* (a click elsewhere, on the screen's buttons below: theirs, the card's
+	focus let go, or its A would press the card's button instead: BACK
+	turning the card over and over) */
+	social_menu.card_focus = SOCIAL_CARD_SLOT_NONE;
+	return FALSE;
 }
 
 boolean social_menu_card_has_options(

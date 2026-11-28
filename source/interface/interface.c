@@ -421,11 +421,17 @@ void interface_draw_fullscreen_overlays(
 	{
 		extern int tag_pack_checklist_shown(void);
 		extern void tag_pack_draw(void);
+		/* port: a Tag Injector profile being made from its maps, its
+		checklist as the tag packs' (port/linux/game/tag_rebuild.c) */
+		extern unsigned char tag_rebuild_checklist_shown(void);
+		extern void tag_rebuild_draw(void);
 
 		/* port: the fork's chat box (port/linux/game/social_chat.c) */
-		if (!tag_pack_checklist_shown())
+		if (!tag_pack_checklist_shown() && !tag_rebuild_checklist_shown())
 			social_chat_draw();
 		tag_pack_draw();
+		if (!tag_pack_checklist_shown())
+			tag_rebuild_draw();
 	}
 	/* port: the host's screen, hosting from the menus, in place of the game
 	(port/linux/game/host_dashboard.c) */

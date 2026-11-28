@@ -9,6 +9,7 @@
 #include "map_share.h"
 #include "network_distributed.h"
 #include "tag_multiplayer.h"
+#include "tag_publish.h"
 #include "tag_share2.h"
 
 #include <stddef.h>
@@ -583,6 +584,8 @@ boolean tag_share2_downloaded(
 		port_tag_profiles_downloaded_identity(downloaded, manifest->id, manifest->owner, authors,
 			manifest->author_count, manifest->revision, manifest->unreliable, share_id);
 		port_tag_profiles_scan();
+		/* (counted on the owner's creator profile) */
+		tag_publish_downloaded(manifest->id, "join");
 	}
 	/* (the delta's archive and folder let go: the downloaded profile is the share) */
 	port_tag_profiles_shared_delete(delta_id);
@@ -614,6 +617,7 @@ void tag_share2_full_imported(
 	{
 		error(_error_silent, "tag share: the downloaded profile is %s's %s, revision %ld", manifest->owner,
 			manifest->id, manifest->revision);
+		tag_publish_downloaded(manifest->id, "join");
 	}
 	port_tag_profiles_scan();
 }

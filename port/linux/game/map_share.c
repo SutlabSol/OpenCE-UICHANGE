@@ -4925,6 +4925,12 @@ void map_share_update(
 	mcc_share_game_update();
 	/* (the map lists' IMPORT: menu_functions.c, mcc_import.c) */
 	map_import_update();
+	/* (a tag profile's details' SIGN IN TO STEAM: menu_functions.c) */
+	{
+		extern void social_menu_steam_screen_poll(void);
+
+		social_menu_steam_screen_poll();
+	}
 	map_share_lock();
 	map_share_facts();
 	if (!globals->thread_started)

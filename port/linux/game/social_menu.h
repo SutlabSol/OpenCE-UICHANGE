@@ -166,14 +166,39 @@ long social_menu_requests_waiting(void);
 the OPTIONS button (another player's); the button pressed: what can be done
 about them */
 boolean social_menu_card_shown(void);
-/* the card's CREATOR PROFILE / SERVICE RECORD button (A with the focus on
-it, Up from the button bar giving it the focus; or a click on where it was
-drawn): the card turned to the other (FALSE: no card to turn); whether it
-has the focus, and giving it or taking it (FALSE: no card's button) */
+/* the card's buttons: CREATOR PROFILE / SERVICE RECORD at its top right,
+and on the creator profile each listed tag profile's DETAILS, whose details
+have DOWNLOAD, DOWNLOADED MAPS and BACK. The card turned to the other
+(FALSE: no card to turn); whether one of its buttons has the focus, and
+giving it (Up from the button bar: the lowest) or taking it (FALSE: no
+card's button); the focus moved by the d-pad to the nearest that way
+(FALSE: Down past the lowest, the focus given back); A on the focused one;
+B on a profile's details (FALSE: none open, B goes on to the screen); and a
+click on one (FALSE: none there) */
 boolean social_menu_card_creator_toggle(void);
-boolean social_menu_card_button_hit(short x, short y);
 boolean social_menu_card_button_focused(void);
 boolean social_menu_card_button_focus(boolean focused);
+boolean social_menu_card_focus_move(short across, short down);
+boolean social_menu_card_press(void);
+boolean social_menu_card_back(void);
+boolean social_menu_card_click(short x, short y);
+/* (once) a tag profile's details' DOWNLOAD was pressed: its question (a
+screen, menu_functions.c's social_menu_steam_screen_poll) is to be opened
+over the Social screen; or its question's SIGN IN TO STEAM: the Steam
+screen. Each comes back to the card and the details */
+boolean social_menu_take_steam_open(void);
+boolean social_menu_take_download_ask(void);
+/* the question's answers: the maps downloaded kept or deleted once its tags
+are out (both then make it), START (every map here), or SIGN IN TO STEAM:
+FALSE when it could not be done */
+enum
+{
+	_social_download_keep,
+	_social_download_delete,
+	_social_download_start,
+	_social_download_steam,
+};
+boolean social_menu_download_answer(short answer);
 boolean social_menu_card_has_options(void);
 void social_menu_card_options(void);
 /* ... and the JOIN button (another's card, a game that may be joined: its

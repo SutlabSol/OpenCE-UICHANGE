@@ -20181,6 +20181,94 @@ static boolean social_screen_open(struct widget_instance *widget, short where, b
 	return ui_widget_port_open(widget, SOCIAL_SCREEN_NAME, widget_deleted);
 }
 
+#define SOCIAL_DOWNLOAD_SCREEN_NAME "pc\\main_menu\\social\\download_screen"
+
+/* every frame (map_share_update): a tag profile's details' DOWNLOAD
+(social_menu.c) opens its question over the Social screen, and the
+question's SIGN IN TO STEAM the Steam screen, once back on the Social
+screen; B on either opens it again, at the card and the details
+(social_menu_take_download_ask, social_menu_take_steam_open) */
+void social_menu_steam_screen_poll(void)
+{
+	struct widget_instance *screen = ui_widget_port_active_screen();
+	char const *name = screen ? tag_get_name(screen->definition_tag_index) : NULL;
+
+	if (!name || strcmp(name, SOCIAL_SCREEN_NAME))
+		return;
+	if (social_menu_take_download_ask())
+	{
+		if (ui_widget_load_by_name_or_tag(SOCIAL_DOWNLOAD_SCREEN_NAME, NONE, NULL, NONE, screen->definition_tag_index,
+			NONE, NONE))
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+		return;
+	}
+	if (!social_menu_take_steam_open() || !steam_downloads_supported())
+		return;
+	if (ui_widget_load_by_name_or_tag(HUB_STEAM_SCREEN, NONE, NULL, NONE, screen->definition_tag_index, NONE, NONE))
+		ui_play_audio_feedback_sound(SOUND_FORWARD);
+}
+
+/* "port rebuild ask update": the question DOWNLOAD asks of a tag profile
+(tag_rebuild.c's): what is missing and where from, and its rows: KEEP THE
+MAPS and DELETE THE MAPS AFTER (maps to download), START (every map here),
+or SIGN IN TO STEAM (its Workshop items need it) */
+static void social_download_update(struct widget_instance *list)
+{
+	static char text[1200];
+	wchar_t wide[1200];
+	short ask = tag_rebuild_question(text, (short)sizeof(text));
+	short index;
+	struct
+	{
+		char const *row;
+		boolean shown;
+	} rows[] = {
+		{ "download_keep", ask == _tag_rebuild_ask_keep },
+		{ "download_delete", ask == _tag_rebuild_ask_keep },
+		{ "download_start", ask == _tag_rebuild_ask_start },
+		{ "download_steam", ask == _tag_rebuild_ask_sign_in },
+	};
+
+	if (ask == _tag_rebuild_ask_none)
+		snprintf(text, sizeof(text), "Its details are not ready any more: B, then DOWNLOAD again.");
+	for (index = 0; text[index] && index < (short)NUMBEROF(wide) - 1; index++)
+		wide[index] = (wchar_t)(unsigned char)text[index];
+	wide[index] = 0;
+	long_text_set(named(screen_of(list), "download_text", 0), wide);
+	for (index = 0; index < (short)NUMBEROF(rows); index++)
+	{
+		struct widget_instance *row = named(list, rows[index].row, 0);
+
+		if (row)
+			row->visible = rows[index].shown;
+	}
+	/* (the focus on a row shown) */
+	if (list->focused_child && !list->focused_child->visible)
+	{
+		for (index = 0; index < (short)NUMBEROF(rows); index++)
+		{
+			struct widget_instance *row = named(list, rows[index].row, 0);
+
+			if (row && row->visible)
+			{
+				list->focused_child = row;
+				break;
+			}
+		}
+	}
+}
+
+/* "port rebuild keep", "port rebuild delete", "port rebuild start", "port
+rebuild steam": the question answered (social_menu.c), and back to the card
+(the profile made under the checklist; or the Steam screen opened) */
+static boolean social_download_answer(struct widget_instance *widget, short answer, boolean *widget_deleted)
+{
+	ui_play_audio_feedback_sound(social_menu_download_answer(answer) ? SOUND_FORWARD : SOUND_ERROR);
+	ui_widget_port_go_back(widget);
+	*widget_deleted = TRUE;
+	return TRUE;
+}
+
 /* joining the game chosen: player 1 in, then the lobby */
 static boolean browser_join(struct widget_instance *widget, short controller, boolean *widget_deleted)
 {
@@ -21557,12 +21645,16 @@ static boolean lobby_player_menu(struct widget_instance *row, short controller)
 	return TRUE;
 }
 
-/* (menu_port_event_taken) the Social screen's player card's button: Up
-into it, A on it, Down (or B, which goes on to the screen) out of it */
+/* (menu_port_event_taken) the Social screen's player card's buttons
+(CREATOR PROFILE, a tag profile's DETAILS, its DOWNLOAD...): Up from the
+button bar into the lowest, the d-pad between them, A on one, Down past
+the lowest (or B, which goes on to the screen) out of them; B on a tag
+profile's details back to the creator profile */
 static unsigned char social_card_event_taken(struct event_record const *event)
 {
 	short button = NONE;
 	short down = 0;
+	short across = 0;
 	boolean focused = social_menu_card_button_focused();
 
 	if (event->type == MENU_EVENT_BUTTON)
@@ -21572,13 +21664,21 @@ static unsigned char social_card_event_taken(struct event_record const *event)
 			return focused;
 		button = event->data.button.index;
 		down = button == _gamepad_binary_button_dpad_up ? -1 : button == _gamepad_binary_button_dpad_down ? 1 : 0;
+		across = button == _gamepad_binary_button_dpad_left ? -1 :
+			button == _gamepad_binary_button_dpad_right ? 1 : 0;
 	}
 	else if (event->type == MENU_EVENT_LEFT_STICK)
 	{
 		down = event->data.stick.y == SHORT_MAX ? -1 : event->data.stick.y == SHORT_MIN ? 1 : 0;
+		across = event->data.stick.x == SHORT_MIN ? -1 : event->data.stick.x == SHORT_MAX ? 1 : 0;
 	}
 	else
 		return FALSE;
+	if ((button == _gamepad_analog_button_b || button == _gamepad_binary_button_back) && social_menu_card_back())
+	{
+		ui_play_audio_feedback_sound(SOUND_BACK);
+		return TRUE;
+	}
 	if (!focused)
 	{
 		if (down >= 0 || !social_menu_card_button_focus(TRUE))
@@ -21591,15 +21691,14 @@ static unsigned char social_card_event_taken(struct event_record const *event)
 		social_menu_card_button_focus(FALSE);
 		return FALSE;
 	}
-	if (down > 0)
+	if (down || across)
 	{
-		social_menu_card_button_focus(FALSE);
+		social_menu_card_focus_move(across, down);
 		ui_play_audio_feedback_sound(SOUND_CURSOR);
 	}
-	else if ((button == _gamepad_analog_button_a || button == _gamepad_binary_button_start) &&
-		social_menu_card_creator_toggle())
+	else if (button == _gamepad_analog_button_a || button == _gamepad_binary_button_start)
 	{
-		ui_play_audio_feedback_sound(SOUND_FORWARD);
+		ui_play_audio_feedback_sound(social_menu_card_press() ? SOUND_FORWARD : SOUND_ERROR);
 	}
 	return TRUE;
 }
@@ -21642,8 +21741,8 @@ unsigned char menu_port_event_taken(void *instance, void *record)
 	if (social_chat_busy())
 		return TRUE;
 	/* (the tag packs' checklist up: nothing until they are written,
-	tag_pack.c) */
-	if (tag_pack_checklist_shown())
+	tag_pack.c; and a tag profile's, being made: tag_rebuild.c) */
+	if (tag_pack_checklist_shown() || tag_rebuild_checklist_shown())
 		return TRUE;
 	/* (the lobby's docked chat, and the one before joining a game under way:
 	lobby_chat_event_taken) */
@@ -21736,11 +21835,11 @@ unsigned char menu_port_pointer_taken(struct halo_ui_pointer const *pointer)
 			firefight_hud_xp_exit_press(FALSE);
 		return TRUE;
 	}
-	if (pointer->left_clicks && tag_pack_checklist_shown())
+	if (pointer->left_clicks && (tag_pack_checklist_shown() || tag_rebuild_checklist_shown()))
 		return TRUE;
-	/* (the Social screen's player card's CREATOR PROFILE / SERVICE RECORD) */
-	if (pointer->left_clicks && social_menu_card_button_hit(pointer->click_x, pointer->click_y) &&
-		social_menu_card_creator_toggle())
+	/* (the Social screen's player card's buttons: CREATOR PROFILE / SERVICE
+	RECORD, a tag profile's DETAILS, its DOWNLOAD...) */
+	if (pointer->left_clicks && social_menu_card_click(pointer->click_x, pointer->click_y))
 	{
 		ui_play_audio_feedback_sound(SOUND_CURSOR);
 		return TRUE;
@@ -28016,6 +28115,22 @@ boolean pc_menu_event_function_invoke(
 		{
 			return social_screen_back(widget, widget_deleted);
 		}
+		else if (!strcmp(name, "port rebuild keep"))
+		{
+			return social_download_answer(widget, _social_download_keep, widget_deleted);
+		}
+		else if (!strcmp(name, "port rebuild delete"))
+		{
+			return social_download_answer(widget, _social_download_delete, widget_deleted);
+		}
+		else if (!strcmp(name, "port rebuild start"))
+		{
+			return social_download_answer(widget, _social_download_start, widget_deleted);
+		}
+		else if (!strcmp(name, "port rebuild steam"))
+		{
+			return social_download_answer(widget, _social_download_steam, widget_deleted);
+		}
 		else if (!strcmp(name, "port social open") || !strcmp(name, "port social moderation") ||
 			!strcmp(name, "port social profile") || !strcmp(name, "port social identity"))
 		{
@@ -28505,6 +28620,8 @@ void pc_menu_game_data_function_invoke(
 		daily_history_update(widget);
 	else if (!strcmp(name, "port daily connection update"))
 		daily_connection_update(widget);
+	else if (!strcmp(name, "port rebuild ask update"))
+		social_download_update(widget);
 	else if (!strcmp(name, "port daily settings update"))
 		daily_settings_update(widget);
 	else if (!strcmp(name, "port custom maps update"))

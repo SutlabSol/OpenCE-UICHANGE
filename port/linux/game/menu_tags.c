@@ -466,6 +466,9 @@ static char const *const port_function_names[] =
 	/* (its window of a server not reached, and Settings > Gameplay >
 	Community's SERVER ADDRESS; B on a field's row) */
 	"port daily try default", "port daily connection edit", "port daily go offline", "port daily retry",
+	/* (a tag profile's DOWNLOAD's question, over the Social screen:
+	social_menu.c) */
+	"port rebuild keep", "port rebuild delete", "port rebuild start", "port rebuild steam",
 	"port daily settings init", "port daily server edit", "port field back",
 	/* (the challenge's screen's BACK, to Campaign's menu, and RANDOM RUN) */
 	"port daily back", "port daily random",
@@ -563,6 +566,8 @@ static char const *const port_game_data_input_names[] =
 	"port leaderboard update",
 	/* (the main menu's DAILY CHALLENGE: the day's challenge, and the past days' rows) */
 	"port daily update", "port history update", "port daily connection update", "port daily settings update",
+	/* (a tag profile's DOWNLOAD's question's text and rows) */
+	"port rebuild ask update",
 	/* (the gametype editor's description, with OPENCE OPTIONS' row) */
 	"port playlist edit desc",
 	/* (Settings > Gameplay's CUSTOM MAPS FOLDER: its folder, and the one chosen) */

@@ -68,6 +68,9 @@ enum map_archive_lookup
 /* the map of that name (a file name less ".map", whatever its case) and
 version (map_share_hash_version's) in the list: FOUND with its size */
 enum map_archive_lookup map_archive_lookup(char const *name, unsigned long version, unsigned long long *size);
+/* ... of that name, of whatever version: FOUND (its version and size) only
+when the list has one map of the name, MISSING for none or several */
+enum map_archive_lookup map_archive_lookup_name(char const *name, unsigned long *version, unsigned long long *size);
 
 /* its download started ahead of any other (one of the screen's stopped and
 queued again), into custom_maps/<file_name>: 1 if it is */

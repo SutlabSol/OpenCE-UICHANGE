@@ -58,6 +58,8 @@ enum
 	PLAYER_ENTRIES = 12,
 	PLAYER_CODE_SIZE = 24,
 	PUBLISH_BOOSTS_QUEUED = 16,
+	/* the most downloads waiting to be told */
+	PUBLISH_DOWNLOADS_QUEUED = 16,
 };
 
 enum
@@ -68,6 +70,7 @@ enum
 	_ask_boost,
 	_ask_revisions,
 	_ask_player,
+	_ask_downloaded,
 };
 
 /* the PUBLISH row's values, in its order ("": OFF) */
@@ -100,6 +103,14 @@ static struct
 		boolean on;
 	} boosts[PUBLISH_BOOSTS_QUEUED];
 	short boost_count;
+	/* the downloads to tell (an id, and how: "join" or "rebuild") */
+	struct
+	{
+		char id[40];
+		char via[8];
+	} downloads[PUBLISH_DOWNLOADS_QUEUED];
+	short download_count;
+	char download_via[8];
 	/* the player whose profiles are wanted, and those come */
 	char player_wanted[PLAYER_CODE_SIZE];
 	char player_had[PLAYER_CODE_SIZE];
@@ -109,6 +120,7 @@ static struct
 		char name[64];
 		char owner[PLAYER_CODE_SIZE];
 		long revision;
+		long downloads;
 	} entries[2][PLAYER_ENTRIES];
 	short entry_counts[2];
 	/* the newest revisions said already, so each is said once */
@@ -295,6 +307,24 @@ static void publish_next(
 		memmove(&publish.boosts[0], &publish.boosts[1], publish.boost_count * sizeof(publish.boosts[0]));
 		return;
 	}
+	/* (a download of another's profile told, to be counted on it) */
+	if (publish.download_count && (strcmp(publish.failed_id, publish.downloads[0].id) ||
+		now - publish.failed_at >= PUBLISH_RETRY_MILLISECONDS))
+	{
+		char body[32];
+
+		snprintf(path, sizeof(path), "/tag-profiles/%s/downloaded", publish.downloads[0].id);
+		snprintf(body, sizeof(body), "{\"via\":\"%s\"}", publish.downloads[0].via);
+		publish.ticket = social_send(path, body);
+		if (!publish.ticket)
+			return;
+		publish.asking = _ask_downloaded;
+		snprintf(publish.id, sizeof(publish.id), "%s", publish.downloads[0].id);
+		snprintf(publish.download_via, sizeof(publish.download_via), "%s", publish.downloads[0].via);
+		publish.download_count--;
+		memmove(&publish.downloads[0], &publish.downloads[1], publish.download_count * sizeof(publish.downloads[0]));
+		return;
+	}
 	/* (a player's profiles, for their creator profile) */
 	if (publish.player_wanted[0] && strcmp(publish.player_wanted, publish.player_had))
 	{
@@ -394,6 +424,18 @@ static void publish_answered(
 			publish.boosts[publish.boost_count++].on = publish.boost_on;
 		}
 		break;
+	case _ask_downloaded:
+		if (!answered && result != _community_net_answered)
+		{
+			/* (told again a while later: the server did not answer) */
+			tag_publish_downloaded(publish.id, publish.download_via);
+			snprintf(publish.failed_id, sizeof(publish.failed_id), "%s", publish.id);
+			publish.failed_at = system_milliseconds();
+		}
+		/* (the creator profile shown asked for again: its count changed) */
+		else if (answered && publish.player_had[0])
+			publish.player_had[0] = 0;
+		break;
 	case _ask_revisions:
 		data = answered ? answer_data(&document) : -1;
 		if (data >= 0)
@@ -468,6 +510,9 @@ static void publish_answered(
 							publish.entries[kind][index].owner, sizeof(publish.entries[kind][index].owner));
 					server_json_get_number(&document, server_json_member(&document, entry, "revision"), &revision);
 					publish.entries[kind][index].revision = (long)revision;
+					revision = 0;
+					server_json_get_number(&document, server_json_member(&document, entry, "downloads"), &revision);
+					publish.entries[kind][index].downloads = (long)revision;
 					publish.entry_counts[kind]++;
 				}
 			}
@@ -643,4 +688,33 @@ void tag_publish_player_refresh(
 	void)
 {
 	publish.player_had[0] = 0;
+}
+
+long tag_publish_player_entry_downloads(
+	boolean boosted,
+	short index)
+{
+	short kind = boosted ? 1 : 0;
+
+	return index >= 0 && index < publish.entry_counts[kind] ? publish.entries[kind][index].downloads : 0;
+}
+
+void tag_publish_downloaded(
+	char const *id,
+	char const *via)
+{
+	short index;
+
+	if (!id || strlen(id) != 32 || !via)
+		return;
+	for (index = 0; index < publish.download_count; index++)
+	{
+		if (!strcmp(publish.downloads[index].id, id))
+			return;
+	}
+	if (publish.download_count == PUBLISH_DOWNLOADS_QUEUED)
+		return;
+	snprintf(publish.downloads[publish.download_count].id, sizeof(publish.downloads[0].id), "%s", id);
+	snprintf(publish.downloads[publish.download_count].via, sizeof(publish.downloads[0].via), "%s", via);
+	publish.download_count++;
 }

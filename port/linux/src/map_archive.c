@@ -1521,6 +1521,46 @@ enum map_archive_lookup map_archive_lookup(char const *name, unsigned long versi
 	return result;
 }
 
+enum map_archive_lookup map_archive_lookup_name(char const *name, unsigned long *version, unsigned long long *size)
+{
+	enum map_archive_lookup result = MAP_ARCHIVE_LOOKUP_MISSING;
+	size_t length;
+	int found = -1;
+	int count = 0;
+	int i;
+
+	*size = 0;
+	*version = 0;
+	if (!map_archive_available() || !name || !*name)
+		return MAP_ARCHIVE_LOOKUP_MISSING;
+	length = strlen(name);
+	if (length > 4 && names_equal(name + length - 4, ".map"))
+		length -= 4;
+	map_archive_start();
+	pthread_mutex_lock(&archive_lock);
+	for (i = 0; archive.list_state == LIST_READY && i < archive.map_count; i++)
+	{
+		struct map const *map = &archive.maps[i];
+
+		if (base_length(map->name) == length && names_equal_length(map->name, name, length))
+		{
+			found = i;
+			count++;
+		}
+	}
+	if (count == 1)
+	{
+		*version = archive.maps[found].version;
+		*size = archive.maps[found].size;
+		result = MAP_ARCHIVE_LOOKUP_FOUND;
+	}
+	/* (none or several in the kept list: GitHub's may differ) */
+	else if (archive.list_state != LIST_READY || !archive.github_done)
+		result = MAP_ARCHIVE_LOOKUP_WAIT;
+	pthread_mutex_unlock(&archive_lock);
+	return result;
+}
+
 int map_archive_fetch(char const *name, unsigned long version, char const *file_name)
 {
 	int found;

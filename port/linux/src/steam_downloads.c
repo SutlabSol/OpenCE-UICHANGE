@@ -116,6 +116,9 @@ enum
 	LISTS_STALE_MS = 5 * 60 * 1000,
 	/* the items hosts' games named, waiting for a signed-in session */
 	WANTED_ITEMS = 8,
+	/* the items whose size and title were asked for (a Tag Injector
+	profile's Workshop items, tag_rebuild.c: steam_downloads_item_info) */
+	LOOKED_ITEMS = 16,
 	/* the items downloaded this session, newest first (MCC FILE STATUS
 	shows them above the rest) */
 	RECENT_ITEMS = 32
@@ -328,6 +331,19 @@ static struct
 	2 queued or under way, 3 done, -1 not to be had */
 	uint64_t install_id;
 	int install_state;
+	/* (why the last install failed, for its caller to show) */
+	char install_why[160];
+	/* the items asked about (steam_downloads_item_info): asked of Steam by
+	the session thread, signed in; state 0 asked, 1 known, -1 not found */
+	struct looked_item
+	{
+		uint64_t id;
+		int state;
+		uint64_t size;
+		char title[96];
+	} looked[LOOKED_ITEMS];
+	int looked_count;
+	int looks_pending;
 	int shared_fetch;
 	/* whether a sign-in is kept (the token's, which is session_lock's: copied
 	here as it is saved or read, for the game thread's asks) */
@@ -1431,7 +1447,12 @@ static void do_wanted(void)
 		if (wanted.id == steam.install_id && steam.install_state == STEAM_INSTALL_UNDER_WAY)
 		{
 			if (!(found && file.manifest))
+			{
 				steam.install_state = STEAM_INSTALL_FAILED;
+				snprintf(steam.install_why, sizeof(steam.install_why), "%s", found ?
+					"Steam has the item, but no files of it." : error[0] ? error :
+					"Steam has no Workshop item of that id.");
+			}
 			else if (!(steam.downloading > 0 && steam.downloading_id == file.id))
 			{
 				int place = queue_find(1, file.id);
@@ -1442,7 +1463,10 @@ static void do_wanted(void)
 					place = queue_find(1, file.id);
 				}
 				if (place < 0)
+				{
 					steam.install_state = STEAM_INSTALL_FAILED;
+					snprintf(steam.install_why, sizeof(steam.install_why), "The download queue is full.");
+				}
 				else if (place > 0)
 				{
 					struct queued_download first = steam.queue[place];
@@ -1548,6 +1572,8 @@ static void joiner_queue(void)
 		int i;
 
 		steam.install_state = STEAM_INSTALL_FAILED;
+		snprintf(steam.install_why, sizeof(steam.install_why), "%s", steam.message[0] ? steam.message :
+			"Not signed in to Steam.");
 		for (i = 0; i < steam.wanted_count; i++)
 		{
 			if (steam.wanted[i].id == steam.install_id)
@@ -1556,6 +1582,52 @@ static void joiner_queue(void)
 				break;
 			}
 		}
+	}
+}
+
+static void field_copy(char *to, size_t size, char const *from);
+
+/* the items asked about (steam_downloads_item_info): each one's size and
+title, asked of Steam, signed in */
+static void do_looks(void)
+{
+	for (;;)
+	{
+		struct steam_workshop_file file;
+		char error[256];
+		uint64_t id = 0;
+		int found = 0;
+		int i;
+
+		pthread_mutex_lock(&steam.state_lock);
+		for (i = 0; i < steam.looked_count && !id; i++)
+		{
+			if (!steam.looked[i].state)
+				id = steam.looked[i].id;
+		}
+		steam.looks_pending = id != 0;
+		if (!id || steam.state != SESSION_IN)
+		{
+			pthread_mutex_unlock(&steam.state_lock);
+			return;
+		}
+		pthread_mutex_unlock(&steam.state_lock);
+		error[0] = 0;
+		pthread_mutex_lock(&steam.session_lock);
+		if (session_ensure(error, sizeof(error)))
+			found = steam_cm_workshop_details(steam.cm, id, &file);
+		pthread_mutex_unlock(&steam.session_lock);
+		platform_log("steam: item %llu asked about: %s", (unsigned long long)id, found ? file.title : "not found");
+		pthread_mutex_lock(&steam.state_lock);
+		for (i = 0; i < steam.looked_count; i++)
+		{
+			if (steam.looked[i].id != id)
+				continue;
+			steam.looked[i].state = found && file.manifest ? 1 : -1;
+			steam.looked[i].size = found ? file.size : 0;
+			field_copy(steam.looked[i].title, sizeof(steam.looked[i].title), found ? file.title : "");
+		}
+		pthread_mutex_unlock(&steam.state_lock);
 	}
 }
 
@@ -1569,7 +1641,7 @@ static void *session_thread(void *unused)
 		pthread_mutex_lock(&steam.state_lock);
 		while (!steam.want_resume && !steam.want_sign_in && !steam.want_password && !steam.want_sign_out &&
 			!steam.want_page && !steam.want_updates && !(steam.wanted_count && steam.state == SESSION_IN) &&
-			steam.shared_fetch != 1)
+			!(steam.looks_pending && steam.state == SESSION_IN) && steam.shared_fetch != 1)
 			pthread_cond_wait(&steam.session_wake, &steam.state_lock);
 		resume = steam.want_resume;
 		sign_in = steam.want_sign_in;
@@ -1627,6 +1699,15 @@ static void *session_thread(void *unused)
 		{
 			activity(0, "asking Steam about the host's map");
 			do_wanted();
+			activity(0, "");
+		}
+		pthread_mutex_lock(&steam.state_lock);
+		page = steam.looks_pending && steam.state == SESSION_IN;
+		pthread_mutex_unlock(&steam.state_lock);
+		if (page)
+		{
+			activity(0, "asking Steam about Workshop items");
+			do_looks();
 			activity(0, "");
 		}
 	}
@@ -2156,7 +2237,11 @@ static void *files_thread(void *unused)
 			the host's) */
 			pthread_mutex_lock(&steam.state_lock);
 			if (steam.install_id == item.id && steam.install_state == STEAM_INSTALL_UNDER_WAY)
+			{
 				steam.install_state = installed ? STEAM_INSTALL_DONE : STEAM_INSTALL_FAILED;
+				if (!installed)
+					snprintf(steam.install_why, sizeof(steam.install_why), "%s", steam.message);
+			}
 			pthread_mutex_unlock(&steam.state_lock);
 			platform_log("steam: item %llu (%s): %s", (unsigned long long)item.id, item.title,
 				installed ? "installed" : "not installed");
@@ -4081,6 +4166,7 @@ int steam_downloads_install_start(unsigned long long id)
 	pthread_mutex_lock(&steam.state_lock);
 	steam.install_id = id;
 	steam.install_state = STEAM_INSTALL_UNDER_WAY;
+	steam.install_why[0] = 0;
 	pthread_mutex_unlock(&steam.state_lock);
 	/* (asked of Steam by the session thread, as a host's item is, then
 	queued first: do_wanted) */
@@ -4105,6 +4191,35 @@ int steam_downloads_install_status(void)
 	return state;
 }
 
+int steam_downloads_signed_in(void)
+{
+	return threads_start() && signed_in_saved();
+}
+
+int steam_downloads_remove_item(unsigned long long id)
+{
+	int i;
+	int taken = 0;
+
+	if (!id || !threads_start())
+		return 0;
+	pthread_mutex_lock(&steam.state_lock);
+	/* (one removal at a time: asked again once the last is under way) */
+	if (!steam.want_remove[0])
+	{
+		snprintf(steam.want_remove, sizeof(steam.want_remove), "%llu", id);
+		for (i = 0; i < steam.package_count; i++)
+		{
+			if (steam.packages[i].id == id)
+				snprintf(steam.want_remove, sizeof(steam.want_remove), "%s", steam.packages[i].folder);
+		}
+		pthread_cond_signal(&steam.files_wake);
+		taken = 1;
+	}
+	pthread_mutex_unlock(&steam.state_lock);
+	return taken;
+}
+
 void steam_downloads_install_progress(unsigned long progress[3])
 {
 	progress[0] = progress[1] = progress[2] = 0;
@@ -4117,6 +4232,56 @@ void steam_downloads_install_progress(unsigned long progress[3])
 		progress[2] = (unsigned long)(steam.speed >> 10);
 	}
 	pthread_mutex_unlock(&steam.state_lock);
+}
+
+void steam_downloads_install_why(char *text, int size)
+{
+	if (size <= 0)
+		return;
+	text[0] = 0;
+	pthread_mutex_lock(&steam.state_lock);
+	snprintf(text, (size_t)size, "%s", steam.install_why[0] ? steam.install_why : "Steam did not say why.");
+	pthread_mutex_unlock(&steam.state_lock);
+}
+
+int steam_downloads_item_info(unsigned long long id, unsigned long long *size, char *title, int title_size)
+{
+	int state = -1;
+	int i;
+
+	if (size)
+		*size = 0;
+	if (title && title_size > 0)
+		title[0] = 0;
+	if (!id || !threads_start() || !signed_in_saved())
+		return -1;
+	pthread_mutex_lock(&steam.state_lock);
+	for (i = 0; i < steam.looked_count && steam.looked[i].id != id; i++)
+		;
+	if (i == steam.looked_count)
+	{
+		/* (a full list: its oldest let go) */
+		if (steam.looked_count == LOOKED_ITEMS)
+		{
+			memmove(&steam.looked[0], &steam.looked[1], sizeof(steam.looked[0]) * (LOOKED_ITEMS - 1));
+			steam.looked_count--;
+		}
+		i = steam.looked_count++;
+		memset(&steam.looked[i], 0, sizeof(steam.looked[i]));
+		steam.looked[i].id = id;
+		steam.looks_pending = 1;
+		joiner_resume();
+	}
+	state = steam.looked[i].state;
+	if (state == 1)
+	{
+		if (size)
+			*size = steam.looked[i].size;
+		if (title && title_size > 0)
+			snprintf(title, (size_t)title_size, "%s", steam.looked[i].title);
+	}
+	pthread_mutex_unlock(&steam.state_lock);
+	return state;
 }
 
 int steam_downloads_take_rescan(void)

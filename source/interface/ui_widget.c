@@ -658,6 +658,7 @@ struct widget_instance;
 #include "custom_edition_maps.h" /* port: port/linux/game/custom_edition_maps.c */
 #include "tag_preview.h" /* port: port/linux/game/tag_preview.c */
 #include "tag_pack.h" /* port: port/linux/game/tag_pack.c */
+#include "tag_rebuild.h" /* port: port/linux/game/tag_rebuild.c */
 #include "map_manager.h" /* port: port/linux/game/map_manager.c */
 #include "interface/ui_widget_event_handler_functions.h"
 #include "interface/ui_widget_text_search_and_replace_functions.h"
@@ -8058,7 +8059,7 @@ void render_ui_widgets(
 	behind their checklist (tag_pack.c); and hosting from the menus, the
 	host's screen is drawn in their place (port/linux/game/host_dashboard.c),
 	the lobby's screen under it unseen */
-	if (tag_pack_checklist_shown() || halo_server_hosting())
+	if (tag_pack_checklist_shown() || tag_rebuild_checklist_shown() || halo_server_hosting())
 		return;
 	if (!virtual_keyboard_active())
 	{

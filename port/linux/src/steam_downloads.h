@@ -112,9 +112,20 @@ the download queue: 1 begun, 0 when there is no Steam sign-in */
 int steam_downloads_install_start(unsigned long long id);
 /* how it is going: STEAM_INSTALL_* */
 int steam_downloads_install_status(void);
+/* whether a Steam sign-in is kept (one the screen made: no screen needed) */
+int steam_downloads_signed_in(void);
+/* a Workshop item installed in mcc_maps removed (a Tag Injector profile
+made again from it, its maps not kept): 0 while another removal is waiting */
+int steam_downloads_remove_item(unsigned long long id);
 /* its progress, in KB: done, of all (0 not yet known), and a second (0 not
 yet measured) */
 void steam_downloads_install_progress(unsigned long progress[3]);
+/* why the last install failed (Steam's words), for its caller to show */
+void steam_downloads_install_why(char *text, int size);
+/* a Workshop item's size in bytes and title, asked of Steam (signed in; a
+Tag Injector profile's items, to download the lightest first): 1 known, 0
+being asked, -1 not to be had (no such item, or no Steam sign-in) */
+int steam_downloads_item_info(unsigned long long id, unsigned long long *size, char *title, int title_size);
 /* nonzero once when files were put in mcc_maps since the last ask (the
 screen's downloads, a joiner's install, the shared sets): the caller
 rescans the MCC catalog (mcc_maps_rescan), the screen open or not */

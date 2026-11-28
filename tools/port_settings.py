@@ -7180,6 +7180,53 @@ def _play() -> list:
     return lines
 
 
+# a tag profile's DOWNLOAD's question (a creator profile's DETAILS,
+# social_menu.c; as the skulls' questions): what is missing and where from,
+# and its rows (menu_functions.c's "port rebuild ask update" shows those that
+# apply): the maps downloaded kept, or deleted once its tags are out (each
+# then makes it), START (every map here), or a Steam sign-in first
+SOCIAL_DOWNLOAD_ROWS = [("download_keep", "KEEP THE MAPS", "port rebuild keep"),
+                        ("download_delete", "DELETE THE MAPS AFTER", "port rebuild delete"),
+                        ("download_start", "START", "port rebuild start"),
+                        ("download_steam", "SIGN IN TO STEAM", "port rebuild steam")]
+
+
+def _social_download() -> list:
+    """DOWNLOAD's question, over the Social screen: its text (the code's)
+    and a row of each answer, which goes back to the Social screen, where the
+    profile is made under its checklist; B and Cancel back as it was"""
+    base = SOCIAL
+    lines = _widget(f"{base}/download_screen",
+                    [("width", 640), ("height", 480), ("flags", "pass_unhandled_to_focused_child"),
+                     ("bitmap", "bitmaps/gradient")],
+                    ['<on event="b" back="true"/>', '<on event="back" back="true"/>',
+                     f'<child widget="{base}/download_title"/>', f'<child widget="{base}/download_text"/>',
+                     f'<child widget="{base}/download_menu"/>'])
+    lines += _widget(f"{base}/download_title",
+                     [("type", "text"), ("controller", 1), ("left", 40), ("top", 40), ("width", 560), ("height", 36),
+                      ("text", "DOWNLOAD TAG PROFILE"), ("font", "ui\\large_ui"), ("color", "#FF2896FF")], [])
+    lines += _widget(f"{base}/download_text",
+                     [("type", "text"), ("controller", 1), ("left", 40), ("top", 84), ("width", 560), ("height", 196),
+                      ("font", "ui\\small_ui"), ("color", "#FFFFFFFF")], [])
+    # (KEEP and DELETE AFTER, or START, or SIGN IN TO STEAM: two places at most)
+    places = {"download_keep": 0, "download_delete": 1, "download_start": 0, "download_steam": 0}
+    children = ['<data input="port rebuild ask update"/>']
+    for row, _, _ in SOCIAL_DOWNLOAD_ROWS:
+        children.append(f'<child{attributes([("widget", f"{base}/{row}"), ("x", 64), ("y", 290 + places[row] * 32)])}/>')
+    children.append('<child widget="common_button_cancel" x="510" y="415"/>')
+    lines += _widget(f"{base}/download_menu",
+                     [("type", "column_list"), ("width", 640), ("height", 480),
+                      ("flags", "pass_unhandled_to_focused_child up_down_tabs_children")], children)
+    for row, label, function in SOCIAL_DOWNLOAD_ROWS:
+        lines += _widget(f"{base}/{row}",
+                         [("type", "text"), ("width", 512), ("height", 28), ("bitmap", "bitmaps/option_bkds"),
+                          ("text", label), ("font", "ui\\large_ui"), ("color", "#FF2896FF"), ("text_x", 13),
+                          ("text_y", 4)],
+                         [f'<on event="a" run="{function}"/>', f'<on event="start" run="{function}"/>',
+                          '<on event="left_mouse" run="mouse emit accept event"/>'])
+    return lines
+
+
 def _social() -> list:
     base = SOCIAL
     back = ['<on event="b" run="port social back"/>', '<on event="back" run="port social back"/>']
@@ -7241,6 +7288,7 @@ def _social() -> list:
                                                                '<on event="start" run="port social options"/>'])
     lines += _text_button(f"{base}/button_back", "BACK", ['<on event="a" run="port social back"/>',
                                                          '<on event="start" run="port social back"/>'])
+    lines += _social_download()
     # (the main menu's social column: your totals and friends, and the chat
     # box, drawn over these text boxes: menu_functions.c's
     # menu_functions_text_box_drawn)
