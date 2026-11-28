@@ -77,6 +77,7 @@ one, as chosen, so a game listed for every build stays so.
 #include "tag_injector.h"
 #include "tag_campaign.h"
 #include "tag_multiplayer.h"
+#include "tag_share2.h"
 #include "network_replay.h"
 #include "halo_firefight.h"
 #include "mcc_cache.h"
@@ -116,6 +117,7 @@ int port_tag_profiles_shared_present(char const *id);
 int port_tag_profiles_shared_remove(char const *name);
 int port_tag_profiles_shared_folder_make(void);
 void port_tag_profiles_shared_path(char const *name, char *path, unsigned long size);
+void port_tag_profiles_shared_folder_path(char const *id, char *path, unsigned long size);
 long port_tag_profiles_shared_build(long profile, unsigned long group, char const *multiplayer, char const *campaign,
 	char const *archive);
 long port_tag_profiles_shared_import(char const *id);
@@ -477,6 +479,16 @@ static boolean share_hash(
 	return TRUE;
 }
 
+boolean tag_multiplayer_archive_hash(
+	char const *host_path,
+	byte *hash,
+	unsigned long *size,
+	byte **piece_hashes,
+	long *piece_count)
+{
+	return share_hash(host_path, hash, size, piece_hashes, piece_count);
+}
+
 /* of the profile the game plays (a multiplayer or campaign profile, or a
 profile the randomizer plays: its own index), the profile it plays, and its
 file's path ("": a profile the randomizer plays has none) */
@@ -625,7 +637,8 @@ static boolean share_build(
 	{
 		error(_error_silent, "tag multiplayer: the tags of %s cannot be shared", port_tag_profiles_name(profile));
 		port_tag_profiles_shared_remove(TAG_SHARE_BUILDING TAG_SHARE_EXTENSION);
-		free(piece_hashes);
+		if (piece_hashes)
+			free(piece_hashes);
 		csmemset(hosted, 0, sizeof(*hosted));
 		return FALSE;
 	}
@@ -640,18 +653,23 @@ static boolean share_build(
 	{
 		error(_error_silent, "tag multiplayer: the share %s cannot be put in its place", hosted->id);
 		port_tag_profiles_shared_remove(TAG_SHARE_BUILDING TAG_SHARE_EXTENSION);
-		free(piece_hashes);
+		if (piece_hashes)
+			free(piece_hashes);
 		csmemset(hosted, 0, sizeof(*hosted));
 		return FALSE;
 	}
 	/* (map sharing sends it without hashing it again) */
 	tag_multiplayer_share_archive_path(hosted->hash, xbox_path, sizeof(xbox_path));
 	map_share_file_hashed(xbox_path, _map_share_file_tags, hosted->size, piece_hashes, piece_count, hosted->hash);
-	free(piece_hashes);
+	if (piece_hashes)
+		free(piece_hashes);
 	hosted->active = TRUE;
 	hosted->kind = kind == _played_randomizer ? _share_randomizer : kind == _played_forge ? _share_forge :
 		kind == _played_firefight ? _share_firefight : _share_profile;
 	tag_multiplayer.hosted_serial++;
+	/* (and its manifest, by which a client with a downloaded profile of it
+	downloads only what it has not got: tag_share2.c) */
+	tag_share2_hosted(profile, hosted->hash);
 	error(_error_silent, "tag multiplayer: shared %ld %s of %s as %s, %lu bytes, in %lu ms", shared,
 		kind == _played_multiplayer ? "weapons" : "tags", port_tag_profiles_name(profile), hosted->id, hosted->size,
 		system_milliseconds() - started);
@@ -770,6 +788,7 @@ static void host_build(
 	tag_multiplayer.wanted_signature = tag_multiplayer.built_signature;
 	csmemset(&tag_multiplayer.hosted, 0, sizeof(tag_multiplayer.hosted));
 	tag_multiplayer.hosted_serial++;
+	tag_share2_hosted(NONE, NULL);
 	if (tag_multiplayer.built_signature)
 		share_build(kind, mp_profile, profile);
 }
@@ -842,6 +861,9 @@ static void host_update(
 		if (tag_multiplayer.told_address[index] == address && tag_multiplayer.told_serial[index] == serial &&
 			!elapsed(tag_multiplayer.told_at[index], now, TAG_SHARE_RETELL_MILLISECONDS))
 			continue;
+		/* (its manifest first, when it is told anew: tag_share2.c) */
+		if (active && (tag_multiplayer.told_address[index] != address || tag_multiplayer.told_serial[index] != serial))
+			tag_share2_manifest_send(index);
 		csmemset(&message, 0, sizeof(message));
 		share_fill_header(&message.header, (word)sizeof(message));
 		if (active)
@@ -890,6 +912,27 @@ static void client_update(
 		playing() || port_tag_profiles_shared_present(remote->id) ||
 		!strcmp(tag_multiplayer.asked_id, remote->id))
 		return;
+	/* (a downloaded profile of the host's profile: only the tags it has not
+	got, share v2's) */
+	{
+		byte delta_hash[TAG_MULTIPLAYER_HASH_BYTES];
+		unsigned long delta_size = 0;
+		short plan = tag_share2_client_plan(remote->hash, remote->id, delta_hash, &delta_size);
+
+		if (plan == _tag_share2_wait || plan == _tag_share2_have)
+			return;
+		if (plan == _tag_share2_delta)
+		{
+			snprintf(tag_multiplayer.asked_id, sizeof(tag_multiplayer.asked_id), "%s", remote->id);
+			if (!port_tag_profiles_shared_folder_make() ||
+				!map_share_tags_download_begin(game->map.name, delta_hash, delta_size))
+			{
+				client_leave("The host's game plays tags of its Tag Injector profile. Downloading them needs map "
+					"downloads (network.map_download) and Custom Edition maps (game.custom_edition) on.");
+			}
+			return;
+		}
+	}
 	snprintf(tag_multiplayer.asked_id, sizeof(tag_multiplayer.asked_id), "%s", remote->id);
 	/* (the folder the download is written into, which this machine may never
 	have made) */
@@ -1250,7 +1293,7 @@ boolean tag_multiplayer_handles_message(
 	if (size < sizeof(header))
 		return FALSE;
 	csmemcpy(&header, message, sizeof(header));
-	return header.type == _distributed_message_tag_share;
+	return header.type == _distributed_message_tag_share || tag_share2_handles_message(message, size);
 }
 
 /* (the host's alone, over its stream, whole) */
@@ -1267,6 +1310,12 @@ void tag_multiplayer_handle_message(
 	} message;
 	struct share *remote = &tag_multiplayer.remote;
 
+	/* (share v2's: its manifest, and a delta asked for and answered) */
+	if (tag_share2_handles_message(data, size))
+	{
+		tag_share2_handle_message(machine_index, data, size, from_stream);
+		return;
+	}
 	if (machine_index != NONE || !from_stream || hosting() || size != sizeof(message))
 		return;
 	csmemcpy(&message, data, sizeof(message));
@@ -1317,6 +1366,19 @@ boolean tag_multiplayer_share_file(
 	return TRUE;
 }
 
+boolean tag_multiplayer_share_file_for(
+	long machine_index,
+	char *path,
+	long path_size,
+	unsigned long *size,
+	unsigned char *hash)
+{
+	/* (a client's delta, while it waits for one: tag_share2.c) */
+	if (hosting() && tag_share2_share_file_for(machine_index, path, path_size, size, hash))
+		return TRUE;
+	return tag_multiplayer_share_file(path, path_size, size, hash);
+}
+
 void tag_multiplayer_share_archive_path(
 	unsigned char const *hash,
 	char *path,
@@ -1336,6 +1398,14 @@ boolean tag_multiplayer_share_downloaded(
 	char host_path[1024];
 
 	(void)path;
+	/* (the delta asked for: the downloaded profile made the share) */
+	if (tag_share2_downloaded(hash, tag_multiplayer.remote.id))
+	{
+		/* (a delta that failed: the share whole asked for next) */
+		if (!port_tag_profiles_shared_present(tag_multiplayer.remote.id))
+			tag_multiplayer.asked_id[0] = 0;
+		return TRUE;
+	}
 	share_id(hash, id);
 	share_host_path(id, host_path, sizeof(host_path));
 	if (!port_tag_profiles_shared_unpack(host_path, id))
@@ -1346,8 +1416,16 @@ boolean tag_multiplayer_share_downloaded(
 	error(_error_silent, "tag multiplayer: downloaded the host's tags (%s)", id);
 	/* (and a copy of them, and of its multiplayer profile, the player's own
 	to play and change: once) */
-	if (port_tag_profiles_shared_import(id) != NONE)
-		error(_error_silent, "tag multiplayer: the host's profile is in TAG PROFILES now, as yours");
+	{
+		long copy = port_tag_profiles_shared_import(id);
+
+		if (copy != NONE)
+		{
+			error(_error_silent, "tag multiplayer: the host's profile is in DOWNLOADED PROFILES now");
+			/* (its owner's identity, when the host told one: tag_share2.c) */
+			tag_share2_full_imported(copy, hash, id);
+		}
+	}
 	return TRUE;
 }
 
@@ -1467,7 +1545,8 @@ boolean tag_multiplayer_replay_share_ready(
 		fclose(from);
 	copied = copied && share_hash(building, found, &found_size, &piece_hashes, &piece_count) &&
 		found_size == size && !csmemcmp(found, hash, sizeof(found));
-	free(piece_hashes);
+	if (piece_hashes)
+		free(piece_hashes);
 	if (!copied || !port_tag_profiles_file_replace(building, archive))
 	{
 		error(_error_silent, "tag multiplayer: the share %s the replay carries cannot be taken out of it", id);
@@ -1541,7 +1620,8 @@ boolean tag_multiplayer_level_share_file(
 
 	if (!level_share_folder[0] || !size)
 		return FALSE;
-	port_tag_profiles_shared_path(level_share_folder, path, size);
+	/* (its own folder, or the downloaded profile that is it) */
+	port_tag_profiles_shared_folder_path(level_share_folder, path, size);
 	length = strlen(path);
 	snprintf(path + length, size - length, "/%s", file);
 	return TRUE;

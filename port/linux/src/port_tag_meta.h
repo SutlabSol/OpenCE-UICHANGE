@@ -19,9 +19,17 @@ its folder) is given its meta the first time this one scans it.
 	  the server says this install's
 	authors = ["ABCD-EFGH", ...]: everyone whose profile it was copied from,
 	  then its owner
-	origin = "local" | "copy" | "imported": made here, a copy of another
-	  profile, or a network game's share copied in (" (online)") by a build
-	  before the downloaded profiles
+	origin = "local" | "copy" | "imported" | "downloaded": made here, a copy
+	  of another profile, a network game's share of the old format (no owner
+	  or sources: a build before the downloaded profiles sent it), or a
+	  downloaded profile (its owner's id, kept as the owner has it)
+	unreliable = true: its tags' maps and data are not known to be the
+	  owner's (an old format share, or a copy of one, however far): played and
+	  hosted as any, never published
+	published = "public" | "unlisted" | "private", published_revision = 3:
+	  published on the community server, and the revision it has
+	boosted = true: a downloaded one, on its player's creator profile
+	update_revision = 4: a downloaded one's newer revision the server has
 	copied_from = "...", copied_revision = 3: a copy's original
 	share = "...": an imported one's share
 	revision = 1: one more each time a scan finds its tags changed
@@ -84,6 +92,16 @@ struct port_tag_meta
 	long copied_revision;
 	char share[40];
 	long revision;
+	int unreliable;
+	/* (tag_publish.c's) published on the community server: its visibility
+	("public", "unlisted", "private"; "" not published) and the revision
+	the server has; boosted (a downloaded one, on its player's creator
+	profile); and a downloaded one's newest revision the server has (0:
+	none heard, or none newer) */
+	char published[12];
+	long published_revision;
+	int boosted;
+	long update_revision;
 	unsigned long created;
 	unsigned long modified;
 	struct port_tag_meta_tag *tags;
@@ -116,6 +134,15 @@ int port_tag_meta_sync(struct port_tag_meta *meta, const char *folder_path, cons
 /* a profile made here with no owner yet given `owner` (this install's
 account, once the server says it), and written; 0 when it needed none */
 int port_tag_meta_owner_fill(struct port_tag_meta *meta, const char *folder_path, const char *owner);
+/* an owner's id written before as another (this install's friend code, as
+a build before the public ids wrote it): its owner and authors made `to`;
+written, 0 when it named neither */
+int port_tag_meta_owner_replace(struct port_tag_meta *meta, const char *folder_path, const char *from, const char *to);
+/* a downloaded profile's identity, its owner's as a network game's host
+told it (share v2, tag_share2.c): its owner's id, owner, authors, revision
+and whether it is unreliable, and the share it is the copy of; written */
+int port_tag_meta_identity_set(struct port_tag_meta *meta, const char *folder_path, const char *id,
+	const char *owner, const char *const *authors, int author_count, long revision, int unreliable, const char *share);
 /* the meta made a network game's share's copy's (`share` its id): of no
 owner known, and written */
 int port_tag_meta_imported(struct port_tag_meta *meta, const char *folder_path, const char *share);

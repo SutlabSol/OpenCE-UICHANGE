@@ -153,7 +153,9 @@ a share it downloaded is named (after the host's names) */
 #define SHARED_MULTIPLAYER_FILE "multiplayer.toml"
 #define SHARED_CAMPAIGN_FILE "campaign.toml"
 #define SHARED_IMPORTED_EXTENSION ".imported"
-#define SHARED_COPY_SUFFIX " (online)"
+/* (its multiplayer and campaign profiles': the tag profile keeps the host's
+name, in DOWNLOADED PROFILES) */
+#define SHARED_COPY_SUFFIX " (downloaded)"
 
 /* ---------- structures */
 
@@ -220,6 +222,9 @@ static struct
 	/* (the props are looked for once a run: 1 tried) */
 	int props_tried;
 	unsigned long scans;
+	/* the downloaded profiles written to anyway: their own updates, and an
+	earlier build's bundles stored again (port_tag_profiles_downloaded_writes) */
+	int downloaded_writes;
 	/* this install's account (its social code), which a profile made here is
 	owned by: "" until the server says it (port_tag_profiles_owner_set) */
 	char owner[PORT_TAG_META_CODE_LENGTH];
@@ -242,6 +247,9 @@ static int names_compare_length(const char *first, const char *second, size_t le
 static unsigned long tag_signature(const struct tag_profile_tag *found);
 static void shared_root(char *path, size_t size);
 static void profile_meta_sync(struct tag_profile *profile, const char *root);
+static int profile_locked(long profile);
+static long downloaded_with_share(const char *share);
+static void profile_folder_path(const struct tag_profile *profile, char *path, size_t size);
 
 static int names_compare(const char *first, const char *second)
 {
@@ -916,6 +924,9 @@ static void profiles_meta_split(const char *root)
 
 			if (!one->meta.id[0] || strcmp(one->meta.id, other->meta.id))
 				continue;
+			/* (a downloaded profile is its owner's id: never split) */
+			if (!strcmp(one->meta.origin, "downloaded") || !strcmp(other->meta.origin, "downloaded"))
+				continue;
 			copy = one->meta.moved && !other->meta.moved ? one : other;
 			snprintf(folder_path, sizeof(folder_path), "%s/%s", root, copy->folder);
 			port_tag_meta_split(&copy->meta, folder_path);
@@ -1287,7 +1298,7 @@ int port_tag_profiles_tag_set_enabled(long profile, long tag, int enabled)
 {
 	struct tag_profile_tag *found = tag_get(profile, tag);
 
-	if (!found)
+	if (!found || profile_locked(profile))
 		return 0;
 	/* (turned on: tried again, whatever it failed by before) */
 	if (enabled && found->options[tag_option_index("failed")][0])
@@ -1321,7 +1332,7 @@ int port_tag_profiles_tag_set_option(long profile, long tag, const char *key, co
 	int option = tag_option_index(key);
 	char clean[MAXIMUM_OPTION_LENGTH];
 
-	if (!found || option < 0 || !tag_option_clean(option, value, clean))
+	if (!found || option < 0 || !tag_option_clean(option, value, clean) || profile_locked(profile))
 		return 0;
 	if (!strcmp(found->options[option], clean))
 		return 1;
@@ -1366,7 +1377,7 @@ int port_tag_profiles_tag_set_edit(long profile, long tag, const char *key, doub
 	struct tag_profile_tag *found = tag_get(profile, tag);
 	struct tag_profile_edit *edit;
 
-	if (!found || !edit_key_valid(key) || value != value || value > 1e9 || value < -1e9)
+	if (!found || !edit_key_valid(key) || value != value || value > 1e9 || value < -1e9 || profile_locked(profile))
 		return 0;
 	edit = edit_find(found, key);
 	if (edit && edit->value == value)
@@ -1390,7 +1401,7 @@ static int edits_clear(long profile, long tag, const char *prefix, int exact)
 	long kept = 0;
 	long index;
 
-	if (!found)
+	if (!found || profile_locked(profile))
 		return 0;
 	for (index = 0; index < found->edit_count; index++)
 	{
@@ -1507,7 +1518,7 @@ long port_tag_profiles_tag_add_stock(long profile, unsigned long group, const ch
 	int number;
 
 	if (!found || profile == SHARED_PROFILE || profile == BAKED_PROFILE || profile == PROPS_PROFILE || !name ||
-		!name[0] || strlen(name) >= sizeof(tag.name))
+		!name[0] || strlen(name) >= sizeof(tag.name) || profile_locked(profile))
 		return -1;
 	if (found->tag_count >= MAXIMUM_PROFILE_TAGS)
 	{
@@ -1578,7 +1589,7 @@ int port_tag_profiles_tag_add(long profile, const char *map, unsigned long group
 	long existing;
 	int suffix;
 
-	if (!found || !name || !name[0] || strlen(name) >= sizeof(tag.name) || !bundle)
+	if (!found || !name || !name[0] || strlen(name) >= sizeof(tag.name) || !bundle || profile_locked(profile))
 		return 0;
 	if (found->tag_count >= MAXIMUM_PROFILE_TAGS && port_tag_profiles_tag_find_from(profile, group, name, map) < 0)
 	{
@@ -1686,7 +1697,7 @@ int port_tag_profiles_tag_remove(long profile, long tag)
 	struct tag_profile *found = profile_get(profile);
 	char path[MAXIMUM_PATH_LENGTH];
 
-	if (!tag_get(profile, tag))
+	if (!tag_get(profile, tag) || profile_locked(profile))
 		return 0;
 	profile_path(found, found->tags[tag].file, path, sizeof(path));
 	platform_log("tag injector: took %s out of the profile %s", found->tags[tag].name, found->name);
@@ -1863,7 +1874,10 @@ int port_tag_profiles_shared_present(const char *id)
 		return 0;
 	port_tag_profiles_shared_path(id, path, sizeof(path));
 	snprintf(path + strlen(path), sizeof(path) - strlen(path), "/profile.toml");
-	return posix_stat(path, &information) == 0 && !(information.flags & _posix_file_is_directory);
+	if (posix_stat(path, &information) == 0 && !(information.flags & _posix_file_is_directory))
+		return 1;
+	/* (a downloaded profile that is the share: share v2) */
+	return downloaded_with_share(id) >= 0;
 }
 
 long port_tag_profiles_shared_open(const char *id)
@@ -1878,7 +1892,13 @@ long port_tag_profiles_shared_open(const char *id)
 	profiles_root(root, sizeof(root));
 	snprintf(folder, sizeof(folder), "%s/%s", SHARED_FOLDER, id);
 	if (!profile_read(&profile, root, folder))
-		return -1;
+	{
+		/* (the downloaded profile that is the share, else none) */
+		long downloaded = downloaded_with_share(id);
+
+		if (downloaded < 0 || !profile_read(&profile, root, port_tag_profiles.profiles[downloaded].folder))
+			return -1;
+	}
 	port_tag_profiles.profiles[SHARED_PROFILE] = profile;
 	port_tag_profiles.shared_open = 1;
 	return SHARED_PROFILE;
@@ -2638,8 +2658,7 @@ long port_tag_profiles_shared_import(const char *id)
 	shared = port_tag_profiles_shared_open(id);
 	if (shared < 0)
 		return -1;
-	snprintf(name, sizeof(name), "%.*s%s", (int)(sizeof(name) - sizeof(SHARED_COPY_SUFFIX)),
-		port_tag_profiles.profiles[SHARED_PROFILE].name, SHARED_COPY_SUFFIX);
+	snprintf(name, sizeof(name), "%s", port_tag_profiles.profiles[SHARED_PROFILE].name);
 	copy = port_tag_profiles_duplicate(shared, name);
 	port_tag_profiles_shared_close();
 	if (copy < 0)
@@ -2653,14 +2672,27 @@ long port_tag_profiles_shared_import(const char *id)
 		char played[MAXIMUM_PATH_LENGTH];
 		size_t length;
 
+		char kept[MAXIMUM_PATH_LENGTH];
+		char root_path[MAXIMUM_PATH_LENGTH];
+
 		port_tag_profiles_shared_path(id, played, sizeof(played));
 		length = strlen(played);
+		profiles_root(root_path, sizeof(root_path));
 		snprintf(played + length, sizeof(played) - length, "/%s", SHARED_MULTIPLAYER_FILE);
 		if (posix_stat(played, &information) == 0)
+		{
 			port_tag_mp_profiles_import(played, SHARED_COPY_SUFFIX, folder);
+			/* (and kept in the downloaded profile, which plays as the share) */
+			snprintf(kept, sizeof(kept), "%s/%s/%s", root_path, folder, SHARED_MULTIPLAYER_FILE);
+			file_copy(played, kept);
+		}
 		snprintf(played + length, sizeof(played) - length, "/%s", SHARED_CAMPAIGN_FILE);
 		if (posix_stat(played, &information) == 0)
+		{
 			port_tag_campaign_profiles_import(played, SHARED_COPY_SUFFIX, folder);
+			snprintf(kept, sizeof(kept), "%s/%s/%s", root_path, folder, SHARED_CAMPAIGN_FILE);
+			file_copy(played, kept);
+		}
 	}
 	if (!file_write(path, folder, (unsigned long)strlen(folder)))
 		platform_log("tag injector: %s cannot be written: the share may be copied again", path);
@@ -2714,21 +2746,23 @@ static void profile_folder_path(const struct tag_profile *profile, char *path, s
 	snprintf(path, size, "%s/%s", profiles_root(root, sizeof(root)), profile->folder);
 }
 
-void port_tag_profiles_owner_set(const char *code)
+void port_tag_profiles_owner_set(const char *public_id, const char *private_code)
 {
 	long index;
 
-	if (!code || !code[0] || !strcmp(port_tag_profiles.owner, code))
+	if (!public_id || !public_id[0] || !strcmp(port_tag_profiles.owner, public_id))
 		return;
-	text_copy(port_tag_profiles.owner, sizeof(port_tag_profiles.owner), code);
+	text_copy(port_tag_profiles.owner, sizeof(port_tag_profiles.owner), public_id);
 	for (index = 0; index < port_tag_profiles.profile_count; index++)
 	{
 		struct tag_profile *profile = &port_tag_profiles.profiles[index];
 		char path[MAXIMUM_PATH_LENGTH];
 
 		profile_folder_path(profile, path, sizeof(path));
-		if (port_tag_meta_owner_fill(&profile->meta, path, code))
-			platform_log("tag injector: the profile %s is %s's", profile->folder, code);
+		/* (the friend code an earlier build wrote: the account's public id) */
+		port_tag_meta_owner_replace(&profile->meta, path, private_code, public_id);
+		if (port_tag_meta_owner_fill(&profile->meta, path, public_id))
+			platform_log("tag injector: the profile %s is %s's", profile->folder, public_id);
 	}
 }
 
@@ -2880,4 +2914,612 @@ const char *port_tag_profiles_tag_match(long profile, long tag)
 	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
 
 	return record ? record->match : "";
+}
+
+/* ---------- downloaded profiles */
+
+int port_tag_profiles_downloaded(long profile)
+{
+	const char *origin = port_tag_profiles_origin(profile);
+
+	return !strcmp(origin, "imported") || !strcmp(origin, "downloaded");
+}
+
+int port_tag_profiles_unreliable(long profile)
+{
+	return profile_meta(profile) && profile_meta(profile)->unreliable;
+}
+
+void port_tag_profiles_downloaded_writes(int allowed)
+{
+	port_tag_profiles.downloaded_writes = allowed;
+}
+
+/* whether a profile is a downloaded one, kept as its owner has it: none of
+its tags or settings changed here (but by its updates) */
+static int profile_locked(long profile)
+{
+	if (!port_tag_profiles.downloaded_writes && port_tag_profiles_downloaded(profile))
+	{
+		platform_log("tag injector: %s is a downloaded profile: it stays as its owner made it (a copy of it can be "
+			"changed)", port_tag_profiles_name(profile));
+		return 1;
+	}
+	return 0;
+}
+
+/* ---------- share v2 (port/linux/game/tag_share2.c)
+
+A network game's share told with its manifest: of each of its tags the
+group, path and map and a fingerprint of its bundle, by which a client that
+has a downloaded profile of the share's owner's id asks the host for the
+tags it has not got alone (a delta: their bundles whole, and the share's
+profile.toml and multiplayer or campaign profile), and makes its downloaded
+profile the share in place. A downloaded profile of a share's id is that
+share: the level plays it (port_tag_profiles_shared_open), and the share's
+own folder can go. */
+
+/* a bundle's fingerprint, of a file of a folder (a tag file's bundle as
+port_tag_store.c reads it back, or a bundle as it is): as
+port_tag_profiles_tag_fingerprint's */
+static int folder_bundle_fingerprint(const char *folder_path, const char *file, char *digits)
+{
+	crypto_blake2b_ctx context;
+	unsigned char hash[PORT_TAG_META_FINGERPRINT_DIGITS / 2];
+	unsigned char chunk[0x4000];
+	unsigned long size = 0;
+	unsigned long offset;
+	long handle = -1;
+	FILE *stream = NULL;
+	int index;
+	int read = 1;
+
+	digits[0] = 0;
+	if (file_is_stored(file))
+	{
+		handle = port_tag_store_open(folder_path, file, &size);
+		if (handle < 0)
+			return 0;
+	}
+	else
+	{
+		char path[MAXIMUM_PATH_LENGTH];
+
+		snprintf(path, sizeof(path), "%s/%s", folder_path, file);
+		stream = fopen(path, "rb");
+		if (!stream || fseek(stream, 0, SEEK_END) != 0 || ftell(stream) <= 0)
+		{
+			if (stream)
+				fclose(stream);
+			return 0;
+		}
+		size = (unsigned long)ftell(stream);
+		fseek(stream, 0, SEEK_SET);
+	}
+	crypto_blake2b_init(&context, sizeof(hash));
+	for (offset = 0; read && offset < size;)
+	{
+		unsigned long count = size - offset < sizeof(chunk) ? size - offset : (unsigned long)sizeof(chunk);
+
+		read = handle >= 0 ? port_tag_store_read(handle, offset, chunk, count) :
+			fread(chunk, 1, count, stream) == count;
+		if (read)
+			crypto_blake2b_update(&context, chunk, count);
+		offset += count;
+	}
+	if (handle >= 0)
+		port_tag_store_close(handle);
+	if (stream)
+		fclose(stream);
+	if (!read)
+		return 0;
+	crypto_blake2b_final(&context, hash);
+	for (index = 0; index < (int)sizeof(hash); index++)
+		snprintf(digits + 2 * index, 3, "%02x", hash[index]);
+	return 1;
+}
+
+/* a line's text kept to one line, without tabs */
+static void manifest_clean(char *destination, size_t size, const char *source)
+{
+	size_t index;
+
+	text_copy(destination, size, source);
+	for (index = 0; destination[index]; index++)
+	{
+		if ((unsigned char)destination[index] < 0x20)
+			destination[index] = ' ';
+	}
+}
+
+long port_tag_profiles_share_manifest(const char *share_folder, const char *id, const char *owner, long revision,
+	int unreliable, const char *const *authors, int author_count, char *text, unsigned long text_size)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+	char folder[MAXIMUM_FOLDER_LENGTH];
+	char folder_path[MAXIMUM_PATH_LENGTH];
+	struct tag_profile shared;
+	char clean[MAXIMUM_TAG_NAME_LENGTH];
+	size_t length;
+	long index;
+	int author;
+
+	if (!text || text_size < 512 || !shared_id_valid(share_folder))
+		return -1;
+	profiles_root(root, sizeof(root));
+	snprintf(folder, sizeof(folder), "%s/%s", SHARED_FOLDER, share_folder);
+	snprintf(folder_path, sizeof(folder_path), "%s/%s", root, folder);
+	if (!profile_read(&shared, root, folder))
+		return -1;
+	manifest_clean(clean, sizeof(clean), shared.name);
+	length = (size_t)snprintf(text, text_size, "OCEM 1\nid %s\nowner %s\nrevision %ld\nunreliable %d\nname %s\n",
+		id ? id : "", owner ? owner : "", revision, unreliable ? 1 : 0, clean);
+	for (author = 0; authors && author < author_count && length < text_size; author++)
+		length += (size_t)snprintf(text + length, text_size - length, "author %s\n", authors[author]);
+	for (index = 0; index < shared.tag_count && length < text_size; index++)
+	{
+		const struct tag_profile_tag *tag = &shared.tags[index];
+		char group[5];
+		char digits[PORT_TAG_META_FINGERPRINT_DIGITS + 1];
+		char map[MAXIMUM_MAP_NAME_LENGTH];
+
+		group_text(tag->group, group);
+		if (tag->stock || !folder_bundle_fingerprint(folder_path, tag->file, digits))
+			text_copy(digits, sizeof(digits), "-");
+		manifest_clean(map, sizeof(map), tag->map);
+		manifest_clean(clean, sizeof(clean), tag->name);
+		length += (size_t)snprintf(text + length, text_size - length, "tag\t%s\t%s\t%lu\t%s\t%s\n", group, digits,
+			tag->size, map, clean);
+	}
+	if (length < text_size)
+		length += (size_t)snprintf(text + length, text_size - length, "end\n");
+	profile_dispose(&shared);
+	if (length >= text_size)
+	{
+		platform_log("tag injector: the share's manifest is longer than %lu bytes", text_size);
+		return -1;
+	}
+	return (long)length;
+}
+
+long port_tag_profiles_share_delta_build(const char *share_folder, const long *tags, long count, const char *archive)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+	char folder[MAXIMUM_FOLDER_LENGTH];
+	char folder_path[MAXIMUM_PATH_LENGTH];
+	char building[MAXIMUM_PATH_LENGTH];
+	struct tag_profile shared;
+	struct archive_entry *entries;
+	long entry_count = 0;
+	long bundles = 0;
+	long index;
+	int written = 1;
+
+	if (!shared_id_valid(share_folder) || count < 0 || count > MAXIMUM_PROFILE_TAGS)
+		return -1;
+	profiles_root(root, sizeof(root));
+	snprintf(folder, sizeof(folder), "%s/%s", SHARED_FOLDER, share_folder);
+	snprintf(folder_path, sizeof(folder_path), "%s/%s", root, folder);
+	if (!profile_read(&shared, root, folder))
+		return -1;
+	entries = calloc((size_t)count + 4, sizeof(*entries));
+	if (!entries)
+	{
+		profile_dispose(&shared);
+		return -1;
+	}
+	/* (its bundles whole, written out first: a tag file's pixels are in the
+	pack, which a client has of its own) */
+	port_tag_profiles_shared_path("deltabuild", building, sizeof(building));
+	folder_delete(building);
+	posix_make_directory(building);
+	for (index = 0; written && index < count; index++)
+	{
+		long tag = tags[index];
+		char name[32];
+		char path[MAXIMUM_PATH_LENGTH];
+		char digits[PORT_TAG_META_FINGERPRINT_DIGITS + 1];
+
+		if (tag < 0 || tag >= shared.tag_count || shared.tags[tag].stock)
+			continue;
+		snprintf(name, sizeof(name), "%ld.tagbundle", tag);
+		snprintf(path, sizeof(path), "%s/%s", building, name);
+		if (file_is_stored(shared.tags[tag].file))
+		{
+			unsigned long size = 0;
+			long handle = port_tag_store_open(folder_path, shared.tags[tag].file, &size);
+			FILE *out = handle >= 0 ? fopen(path, "wb") : NULL;
+			unsigned long offset;
+
+			written = out != NULL;
+			for (offset = 0; written && offset < size;)
+			{
+				unsigned long part = size - offset < sizeof(port_tag_profiles.bounce) ? size - offset :
+					(unsigned long)sizeof(port_tag_profiles.bounce);
+
+				written = port_tag_store_read(handle, offset, port_tag_profiles.bounce, part) &&
+					fwrite(port_tag_profiles.bounce, 1, part, out) == part;
+				offset += part;
+			}
+			if (out)
+				written = fclose(out) == 0 && written;
+			if (handle >= 0)
+				port_tag_store_close(handle);
+		}
+		else
+		{
+			char from[MAXIMUM_PATH_LENGTH];
+
+			snprintf(from, sizeof(from), "%s/%s", folder_path, shared.tags[tag].file);
+			written = file_copy(from, path);
+		}
+		(void)digits;
+		if (written && archive_entry_path(&entries[entry_count], name, path))
+		{
+			entry_count++;
+			bundles++;
+		}
+	}
+	/* (its profile.toml, and the multiplayer or campaign profile it plays) */
+	if (written)
+	{
+		char path[MAXIMUM_PATH_LENGTH];
+
+		snprintf(path, sizeof(path), "%s/profile.toml", folder_path);
+		written = archive_entry_path(&entries[entry_count++], "profile.toml", path);
+		snprintf(path, sizeof(path), "%s/%s", folder_path, SHARED_MULTIPLAYER_FILE);
+		entry_count += archive_entry_path(&entries[entry_count], SHARED_MULTIPLAYER_FILE, path);
+		snprintf(path, sizeof(path), "%s/%s", folder_path, SHARED_CAMPAIGN_FILE);
+		entry_count += archive_entry_path(&entries[entry_count], SHARED_CAMPAIGN_FILE, path);
+	}
+	written = written && archive_write(entries, entry_count, archive);
+	folder_delete(building);
+	free(entries);
+	profile_dispose(&shared);
+	return written ? bundles : -1;
+}
+
+/* the profiles' downloaded one of an owner's id, and of a share's (NONE) */
+long port_tag_profiles_downloaded_find(const char *id)
+{
+	long index;
+
+	for (index = 0; id && id[0] && index < port_tag_profiles.profile_count; index++)
+	{
+		if (port_tag_profiles_downloaded(index) && !strcmp(port_tag_profiles.profiles[index].meta.id, id))
+			return index;
+	}
+	return -1;
+}
+
+static long downloaded_with_share(const char *share)
+{
+	long index;
+
+	for (index = 0; share && share[0] && index < port_tag_profiles.profile_count; index++)
+	{
+		if (port_tag_profiles_downloaded(index) && !strcmp(port_tag_profiles.profiles[index].meta.share, share))
+			return index;
+	}
+	return -1;
+}
+
+long port_tag_profiles_shared_downloaded(const char *id)
+{
+	return shared_id_valid(id) ? downloaded_with_share(id) : -1;
+}
+
+void port_tag_profiles_shared_folder_path(const char *id, char *path, unsigned long size)
+{
+	char own[MAXIMUM_PATH_LENGTH];
+	struct posix_file_information information;
+	long downloaded;
+
+	port_tag_profiles_shared_path(id, own, sizeof(own));
+	snprintf(path, (size_t)size, "%s", own);
+	snprintf(own + strlen(own), sizeof(own) - strlen(own), "/profile.toml");
+	if (posix_stat(own, &information) == 0)
+		return;
+	downloaded = downloaded_with_share(id);
+	if (downloaded >= 0)
+		profile_folder_path(&port_tag_profiles.profiles[downloaded], path, (size_t)size);
+}
+
+int port_tag_profiles_downloaded_identity(long profile, const char *id, const char *owner, const char *const *authors,
+	int author_count, long revision, int unreliable, const char *share)
+{
+	char path[MAXIMUM_PATH_LENGTH];
+	long index;
+
+	if (profile < 0 || profile >= port_tag_profiles.profile_count)
+		return 0;
+	/* (never a profile of this machine's own: its owner has it) */
+	for (index = 0; index < port_tag_profiles.profile_count; index++)
+	{
+		if (index != profile && !port_tag_profiles_downloaded(index) &&
+			!strcmp(port_tag_profiles.profiles[index].meta.id, id ? id : ""))
+		{
+			platform_log("tag injector: the share's profile %s is this machine's own: its download is not kept as "
+				"its owner's", id);
+			return 0;
+		}
+	}
+	profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
+	return port_tag_meta_identity_set(&port_tag_profiles.profiles[profile].meta, path, id, owner, authors,
+		author_count, revision, unreliable, share);
+}
+
+/* a delta's tag of a group, path and map (-1) */
+static long profile_tag_of(const struct tag_profile *profile, unsigned long group, const char *name, const char *map)
+{
+	long index;
+
+	for (index = 0; index < profile->tag_count; index++)
+	{
+		if (profile->tags[index].group == group && !names_compare(profile->tags[index].name, name) &&
+			!strcmp(profile->tags[index].map, map))
+			return index;
+	}
+	return -1;
+}
+
+int port_tag_profiles_downloaded_apply(long profile, const char *delta_id)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+	char folder[MAXIMUM_FOLDER_LENGTH];
+	char delta_path[MAXIMUM_PATH_LENGTH];
+	char target_path[MAXIMUM_PATH_LENGTH];
+	struct tag_profile delta;
+	struct tag_profile *found;
+	long index;
+	int applied = 1;
+	static const char *const settings_files[] = { SHARED_MULTIPLAYER_FILE, SHARED_CAMPAIGN_FILE };
+	size_t file;
+
+	if (profile < 0 || profile >= port_tag_profiles.profile_count || !shared_id_valid(delta_id))
+		return 0;
+	profiles_root(root, sizeof(root));
+	snprintf(folder, sizeof(folder), "%s/%s", SHARED_FOLDER, delta_id);
+	snprintf(delta_path, sizeof(delta_path), "%s/%s", root, folder);
+	if (!profile_read(&delta, root, folder))
+		return 0;
+	port_tag_profiles.downloaded_writes = 1;
+	/* (its tags the share has not, taken out) */
+	for (index = port_tag_profiles.profiles[profile].tag_count - 1; index >= 0; index--)
+	{
+		const struct tag_profile_tag *tag = &port_tag_profiles.profiles[profile].tags[index];
+
+		if (profile_tag_of(&delta, tag->group, tag->name, tag->map) < 0)
+			port_tag_profiles_tag_remove(profile, index);
+	}
+	/* (the share's tags it has not got, or of another bundle, added) */
+	for (index = 0; applied && index < delta.tag_count; index++)
+	{
+		const struct tag_profile_tag *tag = &delta.tags[index];
+		char bundle_path[MAXIMUM_PATH_LENGTH];
+		FILE *stream;
+
+		if (tag->stock)
+		{
+			if (port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map) < 0)
+				applied = port_tag_profiles_tag_add_stock(profile, tag->group, tag->name) >= 0;
+			continue;
+		}
+		snprintf(bundle_path, sizeof(bundle_path), "%s/%ld.tagbundle", delta_path, index);
+		stream = fopen(bundle_path, "rb");
+		if (!stream)
+			continue;
+		if (fseek(stream, 0, SEEK_END) == 0 && ftell(stream) > 0)
+		{
+			unsigned long size = (unsigned long)ftell(stream);
+			unsigned char *bytes = malloc(size);
+
+			fseek(stream, 0, SEEK_SET);
+			applied = bytes && fread(bytes, 1, size, stream) == size &&
+				port_tag_profiles_tag_add(profile, tag->map, tag->group, tag->name, bytes, size, size, NULL, 0);
+			free(bytes);
+		}
+		fclose(stream);
+	}
+	/* (its settings and edits the share's, and its name) */
+	found = &port_tag_profiles.profiles[profile];
+	for (index = 0; applied && index < delta.tag_count; index++)
+	{
+		const struct tag_profile_tag *tag = &delta.tags[index];
+		long target = port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map);
+		struct tag_profile_tag *kept;
+
+		if (target < 0)
+			continue;
+		kept = &found->tags[target];
+		kept->enabled = tag->enabled;
+		memcpy(kept->options, tag->options, sizeof(kept->options));
+		free(kept->edits);
+		kept->edits = NULL;
+		kept->edit_count = 0;
+		if (tag->edit_count)
+		{
+			kept->edits = malloc((size_t)tag->edit_count * sizeof(*kept->edits));
+			if (kept->edits)
+			{
+				memcpy(kept->edits, tag->edits, (size_t)tag->edit_count * sizeof(*kept->edits));
+				kept->edit_count = tag->edit_count;
+			}
+		}
+	}
+	if (applied)
+	{
+		text_copy(found->name, sizeof(found->name), delta.name);
+		applied = profile_write(found);
+	}
+	/* (and the multiplayer or campaign profile it plays, the share's) */
+	profile_folder_path(&port_tag_profiles.profiles[profile], target_path, sizeof(target_path));
+	for (file = 0; applied && file < sizeof(settings_files) / sizeof(settings_files[0]); file++)
+	{
+		char from[MAXIMUM_PATH_LENGTH];
+		char to[MAXIMUM_PATH_LENGTH];
+		struct posix_file_information information;
+
+		snprintf(from, sizeof(from), "%s/%s", delta_path, settings_files[file]);
+		snprintf(to, sizeof(to), "%s/%s", target_path, settings_files[file]);
+		if (posix_stat(from, &information) == 0)
+			applied = file_copy(from, to);
+		else
+			remove(to);
+	}
+	port_tag_profiles.downloaded_writes = 0;
+	profile_dispose(&delta);
+	platform_log("tag injector: the downloaded profile %s %s the share's", port_tag_profiles_name(profile),
+		applied ? "is made" : "could not be made");
+	return applied;
+}
+
+long port_tag_profiles_shared_prune(void)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+	char name[256];
+	void *directory;
+	long pruned = 0;
+
+	shared_root(root, sizeof(root));
+	directory = posix_directory_open(root);
+	while (directory && posix_directory_next(directory, name, sizeof(name)))
+	{
+		char path[MAXIMUM_PATH_LENGTH];
+		char target[MAXIMUM_PATH_LENGTH];
+		struct posix_file_information information;
+		long downloaded;
+		size_t file;
+		static const char *const settings_files[] = { SHARED_MULTIPLAYER_FILE, SHARED_CAMPAIGN_FILE };
+
+		snprintf(path, sizeof(path), "%s/%s", root, name);
+		if (strlen(name) != 16 || strspn(name, "0123456789abcdef") != 16 || posix_stat(path, &information) != 0 ||
+			!(information.flags & _posix_file_is_directory))
+			continue;
+		downloaded = downloaded_with_share(name);
+		if (downloaded < 0)
+			continue;
+		/* (its multiplayer or campaign profile kept with the downloaded one,
+		which an earlier build's copy left out) */
+		profile_folder_path(&port_tag_profiles.profiles[downloaded], target, sizeof(target));
+		for (file = 0; file < sizeof(settings_files) / sizeof(settings_files[0]); file++)
+		{
+			char from[MAXIMUM_PATH_LENGTH];
+			char to[MAXIMUM_PATH_LENGTH];
+
+			snprintf(from, sizeof(from), "%s/%s", path, settings_files[file]);
+			snprintf(to, sizeof(to), "%s/%s", target, settings_files[file]);
+			if (posix_stat(from, &information) == 0 && posix_stat(to, &information) != 0)
+				file_copy(from, to);
+		}
+		if (port_tag_profiles.shared_open &&
+			!strcmp(port_tag_profiles.profiles[SHARED_PROFILE].folder + strlen(SHARED_FOLDER) + 1, name))
+			port_tag_profiles_shared_close();
+		folder_delete(path);
+		snprintf(path, sizeof(path), "%s/%s.tagshare", root, name);
+		remove(path);
+		pruned++;
+	}
+	if (directory)
+		posix_directory_close(directory);
+	if (pruned)
+		platform_log("tag injector: %ld shares are their downloaded profiles now: their own folders are let go",
+			pruned);
+	return pruned;
+}
+
+/* ---------- publishing (port/linux/game/tag_publish.c) */
+
+static int profile_meta_write(long profile)
+{
+	char path[MAXIMUM_PATH_LENGTH];
+
+	if (profile < 0 || profile >= port_tag_profiles.profile_count || !port_tag_profiles.profiles[profile].meta.id[0])
+		return 0;
+	profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
+	return port_tag_meta_write(&port_tag_profiles.profiles[profile].meta, path);
+}
+
+const char *port_tag_profiles_published(long profile, long *revision)
+{
+	if (revision)
+		*revision = profile_meta(profile) ? profile_meta(profile)->published_revision : 0;
+	return profile_meta(profile) ? profile_meta(profile)->published : "";
+}
+
+int port_tag_profiles_published_set(long profile, const char *visibility, long revision)
+{
+	if (!profile_meta(profile))
+		return 0;
+	text_copy(port_tag_profiles.profiles[profile].meta.published, sizeof(port_tag_profiles.profiles[profile].meta.published),
+		visibility);
+	port_tag_profiles.profiles[profile].meta.published_revision = revision;
+	return profile_meta_write(profile);
+}
+
+int port_tag_profiles_boosted(long profile)
+{
+	return profile_meta(profile) && profile_meta(profile)->boosted;
+}
+
+int port_tag_profiles_boosted_set(long profile, int boosted)
+{
+	if (!profile_meta(profile))
+		return 0;
+	port_tag_profiles.profiles[profile].meta.boosted = boosted != 0;
+	return profile_meta_write(profile);
+}
+
+long port_tag_profiles_update_revision(long profile)
+{
+	const struct port_tag_meta *meta = profile_meta(profile);
+
+	return meta && meta->update_revision > meta->revision ? meta->update_revision : 0;
+}
+
+int port_tag_profiles_update_revision_set(long profile, long revision)
+{
+	if (!profile_meta(profile) || port_tag_profiles.profiles[profile].meta.update_revision == revision)
+		return 0;
+	port_tag_profiles.profiles[profile].meta.update_revision = revision;
+	return profile_meta_write(profile);
+}
+
+const char *port_tag_profiles_tag_source_more(long profile, long tag, const char **map_hash, const char **workshop)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+
+	if (map_hash)
+		*map_hash = record ? record->map_hash : "";
+	if (workshop)
+		*workshop = record ? record->workshop : "";
+	return record ? record->match : "";
+}
+
+/* ---------- made again from its maps (port/linux/game/tag_rebuild.c) */
+
+const char *port_tag_profiles_owner_id(void)
+{
+	return port_tag_profiles.owner;
+}
+
+int port_tag_profiles_identity_adopt(long profile, const char *id, long revision)
+{
+	struct port_tag_meta *meta;
+	long index;
+
+	if (profile < 0 || profile >= port_tag_profiles.profile_count || !id || strlen(id) != PORT_TAG_META_ID_DIGITS)
+		return 0;
+	for (index = 0; index < port_tag_profiles.profile_count; index++)
+	{
+		if (index != profile && !strcmp(port_tag_profiles.profiles[index].meta.id, id))
+			return 0;
+	}
+	meta = &port_tag_profiles.profiles[profile].meta;
+	text_copy(meta->id, sizeof(meta->id), id);
+	meta->revision = revision > 0 ? revision : 1;
+	/* (published already, at that revision: it is the server's) */
+	text_copy(meta->published, sizeof(meta->published), "public");
+	meta->published_revision = meta->revision;
+	return profile_meta_write(profile);
 }

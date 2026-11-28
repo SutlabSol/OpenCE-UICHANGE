@@ -507,6 +507,46 @@ chosen for each of the map's by its key (`assault_rifle`, `pistol`,
 `plasma_rifle`, `plasma_pistol`, `needler`), `"original"` the map's own. A
 setting left out is the first of its values.
 
+### Identity, publishing and rebuilding
+
+Each profile has its identity beside its `profile.toml`, in
+`profile.meta.toml` (`port/linux/src/port_tag_meta.h`), which builds before
+it never read or write: `profile.toml` is never changed for it, so every
+profile plays, is changed and is shared by every build as before. The game
+writes it at start for each profile that has none: a permanent id, its
+owner (the account's public id, never its friend code), its authors (a
+copy's are everyone whose profile it was, then its owner), its revision (one
+more each time its tags change), its origin (made here, a copy, a download,
+or an OLD FORMAT one) and, of each tag, a fingerprint of its bundle and its
+source map: the map's file, version and share hash, or its Steam Workshop
+item. A tag taken out from now on is noted as it is taken; one taken out
+before is found at start, once, among the maps of its map's name that have
+its path (of its bundle's kind: Custom Edition or MCC), and left unknown
+when none or more than one has it. Downloaded and OLD FORMAT profiles are
+not looked for.
+
+- **DOWNLOADED PROFILES** lists the network games' profiles, each as its
+  owner made it (no setting of it changes, not even the Tag Editor's):
+  MAKE A COPY there, DELETE PROFILE twice; UPDATE: REV n when its owner
+  published a newer revision (asked at the main menu, said once in the chat).
+- **PUBLISH** (a profile's list, the player's own: never a download or an
+  OLD FORMAT one's copy) sends the instructions to make it again to the
+  community server (`port/linux/game/tag_publish.c`; api-opence's
+  `routes/routes_tag_profiles.js`): each tag's map, version or Workshop item,
+  fingerprint, settings and edits, never its tags. PUBLIC shows it on the
+  player's creator profile, UNLISTED gives it to whoever has its id, PRIVATE
+  keeps it theirs; it is sent again with each revision, and OFF withdraws it.
+- **BOOST** (a downloaded profile's list) shows it on the player's creator
+  profile as one they recommend, its owner named as its maker.
+- **REBUILD FROM MAPS** (a downloaded profile's list) and **PUBLISHED BY
+  YOU** (the menu's top) make a profile again from its instructions
+  (`port/linux/game/tag_rebuild.c`): its maps found here by version, or
+  downloaded from the map archive, each tag taken out of its map and checked
+  against its owner's fingerprint, with their settings and edits. DOWNLOADED
+  MAPS: KEEP keeps the maps downloaded for it; DELETE AFTER deletes each once
+  its tags are out. A downloaded profile is updated in place this way; one
+  of the player's own comes back with its id, as published.
+
 ## In a level
 
 With **TAG INJECTION** on, the difficulty of a campaign level the randomizer
@@ -716,15 +756,27 @@ as its game is hosted.
   "Downloading the host's tag profile". One that cannot download it
   (`network.map_download` or `game.custom_edition` off) leaves the game,
   saying why.
-- **A copy of one's own.** A share downloaded is copied, once, into the
-  player's TAG PROFILES as the host's profile's name and " (online)" (its
-  weapons, their settings and its pack), and its multiplayer profile into
-  MULTIPLAYER PROFILES, named so too and playing that copy: they are the
-  player's to change, play alone or host with. The game itself plays the
-  share as it came, whatever is done to the copy. A share downloaded before
-  copies were made is copied as the Tag Injector's menu opens (without a
-  multiplayer profile, which those shares did not carry). A marker beside
-  the share (`<id>.imported`) keeps a copy deleted from coming back.
+- **A downloaded profile.** A share downloaded is kept, once, in the
+  player's DOWNLOADED PROFILES as the host's profile's name (its tags, their
+  settings and its pack, and the multiplayer or campaign profile it plays),
+  and its multiplayer profile in MULTIPLAYER PROFILES as " (downloaded)". It
+  stays as its owner made it: MAKE A COPY makes one of the player's own to
+  change, and DELETE PROFILE deletes it. A share of a host of a build before
+  share v2 (below) says nothing of its owner: it is OLD FORMAT, and it and
+  every copy of it are played and hosted, but never published.
+- **Share v2** (`port/linux/game/tag_share2.c`). The host tells each player
+  its share's manifest before the share: its owner's identity (the profile's
+  id, owner, authors and revision, `profile.meta.toml`) and of each tag its
+  group, path, map and a fingerprint of its bundle. A player with no
+  downloaded profile of that id downloads the share whole, as above, which
+  is given its owner's identity. One with such a profile asks the host for
+  the tags whose fingerprints it has not got; the host archives them for it
+  alone (`_distributed_message_tag_delta_request`, `_offer`), and the
+  player's downloaded profile is made the share in place: one profile of
+  each id, never one of each revision. A change of the settings alone
+  downloads no tag. The downloaded profile is the share the level plays
+  (`port_tag_profiles_shared_open`), and the share's own folder is let go
+  at the next start.
 - **The level.** As the map loads, every machine adds the share's tags to
   it as a profile's are added to a campaign level ("In a level", above:
   the stock HUDs its weapons are drawn with copied from the campaign maps
@@ -788,8 +840,8 @@ co-op game takes `game.campaign_tag_profile` (with `game.tag_injection` on).
 - **The share** is made, told and downloaded as a multiplayer game's
   (above), of all the profile's tags on (its AI, its weapons and the
   equipment their bundles added), with the campaign profile played
-  (`campaign.toml`); a player's copy of it is a profile and a campaign
-  profile, both " (online)".
+  (`campaign.toml`); a player keeps it as a downloaded profile (above),
+  and its campaign profile as " (downloaded)".
 - **The level.** Each level of the game adds the share's tags on every
   machine as a campaign profile's level played alone adds the profile's
   (the stock HUDs, the skulls' tags), so that they are at the same indices

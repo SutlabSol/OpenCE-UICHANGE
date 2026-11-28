@@ -206,9 +206,11 @@ const char *port_tag_profiles_origin(long profile);
 const char *port_tag_profiles_copied_from(long profile, long *revision);
 int port_tag_profiles_author_count(long profile);
 const char *port_tag_profiles_author(long profile, int author);
-/* this install's account's social code, once the server says it: the owner
-of the profiles made here, and of those made before it was known */
-void port_tag_profiles_owner_set(const char *code);
+/* this install's account's public id (never its friend code, which only it
+is shown), once the server says it: the owner of the profiles made here, and
+of those made before it was known; a profile's owner or author written as
+`private_code` (an earlier build's) is made it */
+void port_tag_profiles_owner_set(const char *public_id, const char *private_code);
 /* a tag's fingerprint: 32 hex digits of a BLAKE2b of its bundle's bytes,
 taken when first wanted and kept in the meta until its file changes. 0 for a
 stock tag, or one whose bundle cannot be read (digits "") */
@@ -223,8 +225,65 @@ int port_tag_profiles_tag_source_set(long profile, long tag, const char *source,
 	const char *map_version, const char *map_hash, const char *workshop, const char *match);
 const char *port_tag_profiles_tag_source(long profile, long tag, const char **map_file, const char **map_version);
 const char *port_tag_profiles_tag_match(long profile, long tag);
+/* whether a profile is a downloaded one (a network game's: origin
+"downloaded", or "imported" of the old format), which stays as its owner
+made it: the functions that change a profile refuse it, but while
+_downloaded_writes allows (its updates, and its bundles stored again); and
+whether it is unreliable (an old format share or a copy of one: its maps
+and data not known to be the owner's, never published) */
+int port_tag_profiles_downloaded(long profile);
+int port_tag_profiles_unreliable(long profile);
+void port_tag_profiles_downloaded_writes(int allowed);
 /* whether a tag's bundle was taken out of an MCC map (its header's flag): 1,
 0 for a Custom Edition map's, -1 when it cannot be read (or a stock tag) */
 int port_tag_profiles_tag_from_mcc(long profile, long tag);
+
+/* Share v2 (port/linux/game/tag_share2.c): a share told with its manifest,
+by which a client with a downloaded profile of its owner's id downloads the
+tags it has not got alone, and makes that profile the share in place.
+_share_manifest writes the manifest of the share in .shared/<share_folder>
+(its tags' groups, paths, maps, sizes and fingerprints) with the identity
+given into text (the caller's), its length, or -1. _share_delta_build
+archives the share's tags given (by their places in its profile.toml) as
+whole bundles, with its profile.toml and multiplayer or campaign profile:
+how many bundles, or -1. _downloaded_find is the downloaded profile of an
+owner's id, _shared_downloaded the one that is a share (-1);
+_downloaded_apply makes a downloaded profile the share unpacked as
+.shared/<delta_id> (its tags not there taken out, its bundles added, its
+settings, edits, name and multiplayer or campaign profile the share's);
+_downloaded_identity gives it its owner's identity, as the share's (0 for
+a profile of this machine's own of that id). _shared_folder_path is the
+folder a share is played from: its own, or the downloaded profile that is
+it. _shared_prune lets go of the shares' folders a downloaded profile is. */
+long port_tag_profiles_share_manifest(const char *share_folder, const char *id, const char *owner, long revision,
+	int unreliable, const char *const *authors, int author_count, char *text, unsigned long text_size);
+long port_tag_profiles_share_delta_build(const char *share_folder, const long *tags, long count, const char *archive);
+long port_tag_profiles_downloaded_find(const char *id);
+long port_tag_profiles_shared_downloaded(const char *id);
+int port_tag_profiles_downloaded_apply(long profile, const char *delta_id);
+int port_tag_profiles_downloaded_identity(long profile, const char *id, const char *owner, const char *const *authors,
+	int author_count, long revision, int unreliable, const char *share);
+void port_tag_profiles_shared_folder_path(const char *id, char *path, unsigned long size);
+long port_tag_profiles_shared_prune(void);
+
+/* (tag_publish.c's) a profile's publishing, in its meta: its visibility on
+the community server ("" not published) and the revision the server has;
+whether a downloaded one is boosted; a downloaded one's newer revision the
+server has (0: none). _tag_source_more: a tag's source's map share hash and
+Steam Workshop item ("" when not known), and how it was found */
+const char *port_tag_profiles_published(long profile, long *revision);
+int port_tag_profiles_published_set(long profile, const char *visibility, long revision);
+int port_tag_profiles_boosted(long profile);
+int port_tag_profiles_boosted_set(long profile, int boosted);
+long port_tag_profiles_update_revision(long profile);
+int port_tag_profiles_update_revision_set(long profile, long revision);
+const char *port_tag_profiles_tag_source_more(long profile, long tag, const char **map_hash, const char **workshop);
+
+/* (tag_rebuild.c) this install's account's public id ("" until known); and
+a profile of the player's own made again from its published instructions
+given back their id and revision, as published (0 when another profile
+here has that id) */
+const char *port_tag_profiles_owner_id(void);
+int port_tag_profiles_identity_adopt(long profile, const char *id, long revision);
 
 #endif

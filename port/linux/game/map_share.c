@@ -4505,13 +4505,14 @@ static void host_request(
 	}
 	needed = custom_edition_shared_level_name(request->level_name) ?
 		custom_edition_map_resource_maps_needed(request->level_name) | FLAG(_map_share_file_map) : 0;
-	if (tag_multiplayer_share_file(NULL, 0, NULL, NULL))
+	/* (a client's delta of the share, while it waits for one: tag_share2.c) */
+	if (tag_multiplayer_share_file_for(machine_index, NULL, 0, NULL, NULL))
 		needed |= FLAG(_map_share_file_tags);
 	for (kind = 0; kind < MAXIMUM_FILES; kind++)
 	{
 		if (!TEST_FLAG(request->wanted, kind) || !TEST_FLAG(needed, kind))
 			continue;
-		if (kind == _map_share_file_tags ? !tag_multiplayer_share_file(path, sizeof(path), NULL, NULL) :
+		if (kind == _map_share_file_tags ? !tag_multiplayer_share_file_for(machine_index, path, sizeof(path), NULL, NULL) :
 			kind != _map_share_file_map && !custom_edition_resource_map_file_path(kind, path))
 			continue;
 		machine->catalog_files[machine->file_count] = map_share_file_hash(path, kind);

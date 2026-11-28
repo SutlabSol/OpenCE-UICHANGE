@@ -1,0 +1,646 @@
+/* The Tag Injector's profiles on the community server (tag_publish.h). */
+
+#include "cseries.h"
+#include "cseries/errors.h"
+#include "interface/ui_widget.h"
+
+#include "social.h"
+#include "social_chat.h"
+#include "tag_publish.h"
+#include "../src/community_net.h"
+#include "../src/server_json.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* port/linux/src/port_tag_profiles.c's (port_tag_profiles.h) */
+long port_tag_profiles_count(void);
+char const *port_tag_profiles_name(long profile);
+char const *port_tag_profiles_id(long profile);
+char const *port_tag_profiles_owner(long profile);
+long port_tag_profiles_revision(long profile);
+char const *port_tag_profiles_origin(long profile);
+int port_tag_profiles_unreliable(long profile);
+int port_tag_profiles_downloaded(long profile);
+int port_tag_profiles_author_count(long profile);
+char const *port_tag_profiles_author(long profile, int author);
+long port_tag_profiles_tag_count(long profile);
+unsigned long port_tag_profiles_tag_group(long profile, long tag);
+char const *port_tag_profiles_tag_name(long profile, long tag);
+char const *port_tag_profiles_tag_map(long profile, long tag);
+int port_tag_profiles_tag_enabled(long profile, long tag);
+int port_tag_profiles_tag_is_stock(long profile, long tag);
+char const *port_tag_profiles_tag_option(long profile, long tag, char const *key);
+long port_tag_profiles_tag_edit_count(long profile, long tag);
+char const *port_tag_profiles_tag_edit_key(long profile, long tag, long edit);
+double port_tag_profiles_tag_edit_value(long profile, long tag, long edit);
+int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size);
+char const *port_tag_profiles_tag_source(long profile, long tag, char const **map_file, char const **map_version);
+char const *port_tag_profiles_tag_source_more(long profile, long tag, char const **map_hash, char const **workshop);
+char const *port_tag_profiles_published(long profile, long *revision);
+int port_tag_profiles_published_set(long profile, char const *visibility, long revision);
+int port_tag_profiles_boosted(long profile);
+int port_tag_profiles_boosted_set(long profile, int boosted);
+long port_tag_profiles_update_revision(long profile);
+int port_tag_profiles_update_revision_set(long profile, long revision);
+void platform_log(char const *format, ...);
+unsigned long system_milliseconds(void);
+
+/* ---------- constants */
+
+enum
+{
+	/* a failed request tried again this long after */
+	PUBLISH_RETRY_MILLISECONDS = 60000,
+	/* the downloaded profiles' revisions asked for this often */
+	UPDATE_CHECK_MILLISECONDS = 15 * 60 * 1000,
+	/* the most a creator profile lists of each */
+	PLAYER_ENTRIES = 12,
+	PLAYER_CODE_SIZE = 24,
+	PUBLISH_BOOSTS_QUEUED = 16,
+};
+
+enum
+{
+	_ask_none,
+	_ask_publish,
+	_ask_withdraw,
+	_ask_boost,
+	_ask_revisions,
+	_ask_player,
+};
+
+/* the PUBLISH row's values, in its order ("": OFF) */
+static char const *const visibilities[] = { "", "public", "unlisted", "private" };
+static char const *const visibility_names[] = { "OFF", "PUBLIC", "UNLISTED", "PRIVATE" };
+
+/* the settings sent (port_tag_profiles.c's, but for "failed": this machine's) */
+static char const *const setting_keys[] = { "faction", "type", "class", "custom_type", "hud", "name", "pickup",
+	"pickup_text", "third_person" };
+
+/* ---------- globals */
+
+static struct
+{
+	int ticket;
+	short asking;
+	/* what is asked about: a profile's id, and its revision then */
+	char id[40];
+	long revision;
+	char visibility[12];
+	boolean boost_on;
+	unsigned long failed_at;
+	char failed_id[40];
+	unsigned long revisions_at;
+	boolean revisions_asked;
+	/* the boosts to send (an id, on or off) */
+	struct
+	{
+		char id[40];
+		boolean on;
+	} boosts[PUBLISH_BOOSTS_QUEUED];
+	short boost_count;
+	/* the player whose profiles are wanted, and those come */
+	char player_wanted[PLAYER_CODE_SIZE];
+	char player_had[PLAYER_CODE_SIZE];
+	struct
+	{
+		char id[40];
+		char name[64];
+		char owner[PLAYER_CODE_SIZE];
+		long revision;
+	} entries[2][PLAYER_ENTRIES];
+	short entry_counts[2];
+	/* the newest revisions said already, so each is said once */
+	unsigned long said_hash;
+	char answer[COMMUNITY_NET_ANSWER_MAXIMUM];
+} publish;
+
+/* ---------- private code */
+
+static boolean publish_online(
+	void)
+{
+	return social_enabled() && community_net_enabled();
+}
+
+static long profile_of_id(
+	char const *id)
+{
+	long profile;
+
+	for (profile = 0; id[0] && profile < port_tag_profiles_count(); profile++)
+	{
+		if (!strcmp(port_tag_profiles_id(profile), id))
+			return profile;
+	}
+	return NONE;
+}
+
+static void group_text(
+	unsigned long group,
+	char text[5])
+{
+	short index;
+
+	for (index = 0; index < 4; index++)
+	{
+		char character = (char)(group >> (24 - 8 * index));
+
+		text[index] = character >= 0x20 && character < 0x7F ? character : '?';
+	}
+	text[4] = 0;
+}
+
+/* a profile's instructions, as POST /tag-profiles/:id takes them */
+static boolean publish_body(
+	long profile,
+	char const *visibility,
+	struct server_json *json)
+{
+	long tag;
+	int author;
+
+	server_json_begin(json);
+	server_json_object_begin(json, NULL);
+	server_json_string(json, "name", port_tag_profiles_name(profile));
+	server_json_integer(json, "revision", port_tag_profiles_revision(profile));
+	server_json_string(json, "visibility", visibility);
+	server_json_boolean(json, "unreliable", port_tag_profiles_unreliable(profile));
+	server_json_array_begin(json, "authors");
+	for (author = 0; author < port_tag_profiles_author_count(profile); author++)
+	{
+		/* (public ids alone: an earlier build's friend codes left out) */
+		if (port_tag_profiles_author(profile, author)[0] == 'p')
+			server_json_string(json, NULL, port_tag_profiles_author(profile, author));
+	}
+	server_json_array_end(json);
+	server_json_array_begin(json, "tags");
+	for (tag = 0; tag < port_tag_profiles_tag_count(profile); tag++)
+	{
+		char group[5];
+		char digits[40];
+		char const *map_file = "";
+		char const *map_version = "";
+		char const *map_hash = "";
+		char const *workshop = "";
+		char const *source = port_tag_profiles_tag_source(profile, tag, &map_file, &map_version);
+		short key;
+		long edit;
+		long edit_count = port_tag_profiles_tag_edit_count(profile, tag);
+
+		port_tag_profiles_tag_source_more(profile, tag, &map_hash, &workshop);
+		group_text(port_tag_profiles_tag_group(profile, tag), group);
+		server_json_object_begin(json, NULL);
+		server_json_string(json, "group", group);
+		server_json_string(json, "path", port_tag_profiles_tag_name(profile, tag));
+		server_json_string(json, "map", port_tag_profiles_tag_map(profile, tag));
+		server_json_string(json, "source", port_tag_profiles_tag_is_stock(profile, tag) ? "stock" :
+			source[0] ? source : "unknown");
+		if (map_file[0])
+			server_json_string(json, "mapFile", map_file);
+		if (strlen(map_version) == 8)
+			server_json_string(json, "mapVersion", map_version);
+		if (strlen(map_hash) == 64)
+			server_json_string(json, "mapHash", map_hash);
+		if (workshop[0])
+			server_json_string(json, "workshop", workshop);
+		if (port_tag_profiles_tag_fingerprint(profile, tag, digits, sizeof(digits)) && strlen(digits) == 32)
+			server_json_string(json, "fingerprint", digits);
+		server_json_boolean(json, "enabled", port_tag_profiles_tag_enabled(profile, tag));
+		server_json_object_begin(json, "settings");
+		for (key = 0; key < (short)NUMBEROF(setting_keys); key++)
+		{
+			char const *value = port_tag_profiles_tag_option(profile, tag, setting_keys[key]);
+
+			if (value && value[0])
+				server_json_string(json, setting_keys[key], value);
+		}
+		server_json_object_end(json);
+		if (edit_count)
+		{
+			server_json_object_begin(json, "edits");
+			for (edit = 0; edit < edit_count; edit++)
+				server_json_real(json, port_tag_profiles_tag_edit_key(profile, tag, edit),
+					port_tag_profiles_tag_edit_value(profile, tag, edit));
+			server_json_object_end(json);
+		}
+		server_json_object_end(json);
+	}
+	server_json_array_end(json);
+	server_json_object_end(json);
+	return !json->failed;
+}
+
+/* the next thing to tell the server, if any: a publish or withdraw, a
+boost, the downloaded profiles' revisions */
+static void publish_next(
+	unsigned long now)
+{
+	char path[128];
+	long profile;
+	struct server_json json;
+
+	/* (a profile published whose revision the server has not; or withdrawn) */
+	for (profile = 0; profile < port_tag_profiles_count(); profile++)
+	{
+		long sent = 0;
+		char const *visibility = port_tag_profiles_published(profile, &sent);
+		char const *id = port_tag_profiles_id(profile);
+
+		if (!id[0] || port_tag_profiles_downloaded(profile))
+			continue;
+		if (!strcmp(publish.failed_id, id) && now - publish.failed_at < PUBLISH_RETRY_MILLISECONDS)
+			continue;
+		if (visibility[0] && sent != port_tag_profiles_revision(profile) && tag_publish_allowed(profile))
+		{
+			if (!publish_body(profile, visibility, &json))
+			{
+				server_json_free(&json);
+				continue;
+			}
+			snprintf(path, sizeof(path), "/tag-profiles/%s", id);
+			publish.ticket = social_send(path, server_json_text(&json));
+			server_json_free(&json);
+			if (!publish.ticket)
+				return;
+			publish.asking = _ask_publish;
+			snprintf(publish.id, sizeof(publish.id), "%s", id);
+			snprintf(publish.visibility, sizeof(publish.visibility), "%s", visibility);
+			publish.revision = port_tag_profiles_revision(profile);
+			return;
+		}
+		if (!visibility[0] && sent > 0)
+		{
+			snprintf(path, sizeof(path), "/tag-profiles/%s/withdraw", id);
+			publish.ticket = social_send(path, "{}");
+			if (!publish.ticket)
+				return;
+			publish.asking = _ask_withdraw;
+			snprintf(publish.id, sizeof(publish.id), "%s", id);
+			return;
+		}
+	}
+	/* (a boost turned on or off) */
+	if (publish.boost_count)
+	{
+		snprintf(path, sizeof(path), "/tag-profiles/%s/boost", publish.boosts[0].id);
+		publish.ticket = social_send(path, publish.boosts[0].on ? "{\"on\":true}" : "{\"on\":false}");
+		if (!publish.ticket)
+			return;
+		publish.asking = _ask_boost;
+		snprintf(publish.id, sizeof(publish.id), "%s", publish.boosts[0].id);
+		publish.boost_on = publish.boosts[0].on;
+		publish.boost_count--;
+		memmove(&publish.boosts[0], &publish.boosts[1], publish.boost_count * sizeof(publish.boosts[0]));
+		return;
+	}
+	/* (a player's profiles, for their creator profile) */
+	if (publish.player_wanted[0] && strcmp(publish.player_wanted, publish.player_had))
+	{
+		snprintf(path, sizeof(path), "/players/%s/tag-profiles", publish.player_wanted);
+		publish.ticket = social_send(path, NULL);
+		if (publish.ticket)
+		{
+			publish.asking = _ask_player;
+			snprintf(publish.id, sizeof(publish.id), "%s", publish.player_wanted);
+		}
+		return;
+	}
+	/* (the downloaded profiles' newer revisions, at the main menu) */
+	if (main_menu_is_active() && (!publish.revisions_asked || now - publish.revisions_at >= UPDATE_CHECK_MILLISECONDS))
+	{
+		short count = 0;
+
+		publish.revisions_asked = TRUE;
+		publish.revisions_at = now;
+		server_json_begin(&json);
+		server_json_object_begin(&json, NULL);
+		server_json_array_begin(&json, "ids");
+		for (profile = 0; profile < port_tag_profiles_count() && count < 128; profile++)
+		{
+			if (!strcmp(port_tag_profiles_origin(profile), "downloaded"))
+			{
+				server_json_string(&json, NULL, port_tag_profiles_id(profile));
+				count++;
+			}
+		}
+		server_json_array_end(&json);
+		server_json_object_end(&json);
+		if (count)
+		{
+			publish.ticket = social_send("/tag-profiles/revisions", server_json_text(&json));
+			if (publish.ticket)
+				publish.asking = _ask_revisions;
+		}
+		server_json_free(&json);
+	}
+}
+
+/* an answer's document and its data's token (-1 for none) */
+static int answer_data(
+	struct server_json_document *document)
+{
+	if (!server_json_parse(document, publish.answer, (int)strlen(publish.answer), 12))
+		return -1;
+	return server_json_member(document, 0, "data");
+}
+
+static void publish_answered(
+	int result,
+	int status)
+{
+	long profile = profile_of_id(publish.id);
+	boolean answered = result == _community_net_answered && status == 200;
+	struct server_json_document document;
+	int data;
+
+	switch (publish.asking)
+	{
+	case _ask_publish:
+		if (answered && profile != NONE)
+		{
+			port_tag_profiles_published_set(profile, publish.visibility, publish.revision);
+			platform_log("tag publish: %s published (%s, revision %ld)", port_tag_profiles_name(profile),
+				publish.visibility, publish.revision);
+		}
+		else if (result == _community_net_answered && (status == 403 || status == 422) && profile != NONE)
+		{
+			/* (another's id, or what the server does not take: not sent again) */
+			platform_log("tag publish: %s was not taken (%d): %.200s", port_tag_profiles_name(profile), status,
+				publish.answer);
+			port_tag_profiles_published_set(profile, "", 0);
+		}
+		else
+		{
+			snprintf(publish.failed_id, sizeof(publish.failed_id), "%s", publish.id);
+			publish.failed_at = system_milliseconds();
+		}
+		break;
+	case _ask_withdraw:
+		if (profile != NONE && (answered || (result == _community_net_answered && status == 404)))
+			port_tag_profiles_published_set(profile, "", 0);
+		else
+		{
+			snprintf(publish.failed_id, sizeof(publish.failed_id), "%s", publish.id);
+			publish.failed_at = system_milliseconds();
+		}
+		break;
+	case _ask_boost:
+		if (!answered && result != _community_net_answered && publish.boost_count < PUBLISH_BOOSTS_QUEUED)
+		{
+			/* (tried again later: the server did not answer) */
+			snprintf(publish.boosts[publish.boost_count].id, sizeof(publish.boosts[0].id), "%s", publish.id);
+			publish.boosts[publish.boost_count++].on = publish.boost_on;
+		}
+		break;
+	case _ask_revisions:
+		data = answered ? answer_data(&document) : -1;
+		if (data >= 0)
+		{
+			int revisions = server_json_member(&document, data, "revisions");
+			short newer = 0;
+			unsigned long said = 2166136261UL;
+
+			for (profile = 0; revisions >= 0 && profile < port_tag_profiles_count(); profile++)
+			{
+				int entry = strcmp(port_tag_profiles_origin(profile), "downloaded") ? -1 :
+					server_json_member(&document, revisions, port_tag_profiles_id(profile));
+				double revision = 0;
+
+				if (entry < 0 || !server_json_get_number(&document, server_json_member(&document, entry, "revision"),
+					&revision))
+					continue;
+				port_tag_profiles_update_revision_set(profile, (long)revision);
+				if ((long)revision > port_tag_profiles_revision(profile))
+				{
+					char const *id = port_tag_profiles_id(profile);
+
+					newer++;
+					for (; *id; id++)
+						said = (said ^ (unsigned char)*id) * 16777619UL;
+					said = (said ^ (unsigned long)revision) * 16777619UL;
+				}
+			}
+			/* (said once for each set of newer revisions) */
+			if (newer && said != publish.said_hash)
+			{
+				char text[160];
+
+				publish.said_hash = said;
+				snprintf(text, sizeof(text), "%d downloaded tag profile%s %s an update: DOWNLOADED PROFILES says which.",
+					newer, newer == 1 ? "" : "s", newer == 1 ? "has" : "have");
+				social_chat_notice_text(text);
+			}
+		}
+		if (data >= -1 && answered)
+			server_json_document_free(&document);
+		break;
+	case _ask_player:
+		data = answered ? answer_data(&document) : -1;
+		publish.entry_counts[0] = 0;
+		publish.entry_counts[1] = 0;
+		if (data >= 0)
+		{
+			short kind;
+
+			for (kind = 0; kind < 2; kind++)
+			{
+				int list = server_json_member(&document, data, kind ? "boosted" : "made");
+				short index;
+
+				for (index = 0; list >= 0 && index < PLAYER_ENTRIES; index++)
+				{
+					int entry = server_json_element(&document, list, index);
+					double revision = 0;
+
+					if (entry < 0)
+						break;
+					server_json_get_string(&document, server_json_member(&document, entry, "id"),
+						publish.entries[kind][index].id, sizeof(publish.entries[kind][index].id));
+					server_json_get_string(&document, server_json_member(&document, entry, "name"),
+						publish.entries[kind][index].name, sizeof(publish.entries[kind][index].name));
+					/* (its owner by name, else by public id) */
+					if (!server_json_get_string(&document, server_json_member(&document, entry, "ownerName"),
+						publish.entries[kind][index].owner, sizeof(publish.entries[kind][index].owner)) ||
+						!publish.entries[kind][index].owner[0])
+						server_json_get_string(&document, server_json_member(&document, entry, "owner"),
+							publish.entries[kind][index].owner, sizeof(publish.entries[kind][index].owner));
+					server_json_get_number(&document, server_json_member(&document, entry, "revision"), &revision);
+					publish.entries[kind][index].revision = (long)revision;
+					publish.entry_counts[kind]++;
+				}
+			}
+		}
+		if (answered)
+			server_json_document_free(&document);
+		/* (had, whatever came: asked again when another is wanted) */
+		snprintf(publish.player_had, sizeof(publish.player_had), "%s", publish.id);
+		break;
+	}
+}
+
+/* ---------- public code */
+
+void tag_publish_tick(
+	void)
+{
+	unsigned long now = system_milliseconds();
+
+	if (!publish_online())
+		return;
+	if (publish.ticket)
+	{
+		int status = 0;
+		int result = community_net_poll(publish.ticket, &status, publish.answer, sizeof(publish.answer));
+
+		if (result == _community_net_waiting)
+			return;
+		publish.ticket = 0;
+		publish_answered(result, status);
+		publish.asking = _ask_none;
+		return;
+	}
+	publish_next(now);
+}
+
+boolean tag_publish_allowed(
+	long profile)
+{
+	char const *origin = port_tag_profiles_origin(profile);
+
+	return profile != NONE && port_tag_profiles_id(profile)[0] && !port_tag_profiles_unreliable(profile) &&
+		(!strcmp(origin, "local") || !strcmp(origin, "copy"));
+}
+
+void tag_publish_state_text(
+	long profile,
+	char *text,
+	short size)
+{
+	long sent = 0;
+	char const *visibility = port_tag_profiles_published(profile, &sent);
+	short index;
+
+	if (port_tag_profiles_unreliable(profile))
+	{
+		snprintf(text, size, "OLD FORMAT");
+		return;
+	}
+	if (!tag_publish_allowed(profile))
+	{
+		snprintf(text, size, "-");
+		return;
+	}
+	for (index = 0; index < (short)NUMBEROF(visibilities) && strcmp(visibilities[index], visibility); index++)
+	{
+	}
+	if (index == (short)NUMBEROF(visibilities))
+		index = 0;
+	snprintf(text, size, "%s%s", visibility_names[index],
+		!publish_online() && index ? " (OFFLINE)" : (index && sent != port_tag_profiles_revision(profile)) ||
+		(!index && sent > 0) ? " (SENDING)" : "");
+}
+
+boolean tag_publish_step(
+	long profile,
+	short step)
+{
+	long sent = 0;
+	char const *visibility = port_tag_profiles_published(profile, &sent);
+	short count = (short)NUMBEROF(visibilities);
+	short index;
+
+	if (!tag_publish_allowed(profile))
+		return FALSE;
+	for (index = 0; index < count && strcmp(visibilities[index], visibility); index++)
+	{
+	}
+	index = (short)(((index == count ? 0 : index) + (step < 0 ? count - 1 : 1)) % count);
+	/* (the revision the server has kept: a new visibility is sent at once) */
+	port_tag_profiles_published_set(profile, visibilities[index], index ? 0 : sent);
+	publish.failed_id[0] = 0;
+	return TRUE;
+}
+
+void tag_publish_boost_text(
+	long profile,
+	char *text,
+	short size)
+{
+	if (!port_tag_profiles_downloaded(profile) || strcmp(port_tag_profiles_origin(profile), "downloaded"))
+		snprintf(text, size, "-");
+	else
+		snprintf(text, size, "%s", port_tag_profiles_boosted(profile) ? "ON" : "OFF");
+}
+
+boolean tag_publish_boost_toggle(
+	long profile)
+{
+	boolean on;
+
+	if (strcmp(port_tag_profiles_origin(profile), "downloaded") || publish.boost_count >= PUBLISH_BOOSTS_QUEUED)
+		return FALSE;
+	on = !port_tag_profiles_boosted(profile);
+	if (!port_tag_profiles_boosted_set(profile, on))
+		return FALSE;
+	snprintf(publish.boosts[publish.boost_count].id, sizeof(publish.boosts[0].id), "%s", port_tag_profiles_id(profile));
+	publish.boosts[publish.boost_count++].on = on;
+	return TRUE;
+}
+
+void tag_publish_player_want(
+	char const *code)
+{
+	if (code && strcmp(code, publish.player_wanted))
+	{
+		snprintf(publish.player_wanted, sizeof(publish.player_wanted), "%s", code);
+		publish.entry_counts[0] = 0;
+		publish.entry_counts[1] = 0;
+		publish.player_had[0] = 0;
+	}
+}
+
+boolean tag_publish_player_had(
+	char const *code)
+{
+	return code && code[0] && !strcmp(code, publish.player_had);
+}
+
+short tag_publish_player_count(
+	boolean boosted)
+{
+	return publish.entry_counts[boosted ? 1 : 0];
+}
+
+boolean tag_publish_player_entry(
+	boolean boosted,
+	short index,
+	char const **name,
+	char const **owner,
+	long *revision)
+{
+	short kind = boosted ? 1 : 0;
+
+	if (index < 0 || index >= publish.entry_counts[kind])
+		return FALSE;
+	*name = publish.entries[kind][index].name;
+	*owner = publish.entries[kind][index].owner;
+	*revision = publish.entries[kind][index].revision;
+	return TRUE;
+}
+
+char const *tag_publish_player_entry_id(
+	boolean boosted,
+	short index)
+{
+	short kind = boosted ? 1 : 0;
+
+	return index >= 0 && index < publish.entry_counts[kind] ? publish.entries[kind][index].id : "";
+}
+
+void tag_publish_player_refresh(
+	void)
+{
+	publish.player_had[0] = 0;
+}

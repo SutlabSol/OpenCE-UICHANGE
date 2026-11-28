@@ -136,6 +136,14 @@ boolean tag_multiplayer_share_file(
 	long path_size,
 	unsigned long *size,
 	unsigned char *hash);
+/* ... the file map sharing sends a client machine for the share: its delta,
+while it waits for one (share v2, tag_share2.c), else the share */
+boolean tag_multiplayer_share_file_for(
+	long machine_index,
+	char *path,
+	long path_size,
+	unsigned long *size,
+	unsigned char *hash);
 void tag_multiplayer_share_archive_path(
 	unsigned char const *hash,
 	char *path,

@@ -525,6 +525,10 @@ int port_tag_profiles_tag_source_set(long profile, long tag, char const *source,
 char const *port_tag_profiles_tag_source(long profile, long tag, char const **map_file, char const **map_version);
 char const *port_tag_profiles_tag_match(long profile, long tag);
 int port_tag_profiles_tag_from_mcc(long profile, long tag);
+int port_tag_profiles_downloaded(long profile);
+int port_tag_profiles_unreliable(long profile);
+void port_tag_profiles_downloaded_writes(int allowed);
+long port_tag_profiles_shared_prune(void);
 char const *port_tag_profiles_origin(long profile);
 unsigned long system_milliseconds(void);
 int port_tag_profiles_tag_is_stock(long profile, long tag);
@@ -1789,6 +1793,10 @@ static void profiles_sources_find(
 	long found = 0;
 	unsigned long started = system_milliseconds();
 
+	/* (the shares a downloaded profile is: their own folders let go, no game
+	playing them now) */
+	port_tag_profiles_shared_prune();
+
 	for (profile = 0; profile < profile_count; profile++)
 	{
 		long tag_count = port_tag_profiles_tag_count(profile);
@@ -1799,6 +1807,7 @@ static void profiles_sources_find(
 		short first;
 
 		if ((strcmp(port_tag_profiles_origin(profile), "local") && strcmp(port_tag_profiles_origin(profile), "copy")) ||
+			port_tag_profiles_unreliable(profile) ||
 			source_look_text_has(port_tag_profiles_folder(profile), "online") ||
 			source_look_text_has(port_tag_profiles_name(profile), "online"))
 		{
@@ -2424,21 +2433,19 @@ static boolean menu_tag_in_category(
 	return FALSE;
 }
 
-boolean tag_injector_map_open(
-	short map)
+/* the map at tag_injector_menu.path opened as the menu's (`opened` its
+place in MAPS' list, or MAXIMUM_TAG_INJECTOR_MAPS for one opened by its file:
+tag_injector_extract_begin), its tags listed by kind */
+static boolean menu_map_open_path(
+	short opened,
+	boolean mcc,
+	char const *level_name)
 {
 	struct injector_map_header *header;
-	char const *level_name;
 	short category;
 	long absolute;
 
-	tag_injector_map_close();
-	if (!menu_map_path(map, tag_injector_menu.path))
-	{
-		error(_error_silent, "tag injector: map %d has no file", map);
-		return FALSE;
-	}
-	tag_injector_menu.mcc_open = tag_injector_menu.maps[map].mcc;
+	tag_injector_menu.mcc_open = mcc;
 	header = menu_bundle_open(NULL, 0);
 	if (!header)
 	{
@@ -2446,10 +2453,9 @@ boolean tag_injector_map_open(
 		return FALSE;
 	}
 	tag_injector_menu.header = header;
-	tag_injector_menu.opened = map;
-	level_name = tag_injector_menu.mcc_open ? mcc_maps_level_name(tag_injector_menu.maps[map].mcc_index) :
-		custom_edition_maps_level_name(tag_injector_menu.maps[map].display_index);
-	snprintf(tag_injector_menu.map_name, sizeof(tag_injector_menu.map_name), "%s", tag_name_strip_path(level_name));
+	tag_injector_menu.opened = opened;
+	snprintf(tag_injector_menu.map_name, sizeof(tag_injector_menu.map_name), "%s",
+		level_name ? tag_name_strip_path(level_name) : "");
 	menu_names_restore(header);
 	menu_hands_find(header);
 	for (category = 0; category < NUMBER_OF_TAG_INJECTOR_CATEGORIES; category++)
@@ -2485,6 +2491,82 @@ boolean tag_injector_map_open(
 		tag_injector_menu.tag_counts[_tag_injector_weapons], tag_injector_menu.tag_counts[_tag_injector_ai]);
 
 	return TRUE;
+}
+
+boolean tag_injector_map_open(
+	short map)
+{
+	tag_injector_map_close();
+	if (!menu_map_path(map, tag_injector_menu.path))
+	{
+		error(_error_silent, "tag injector: map %d has no file", map);
+		return FALSE;
+	}
+	return menu_map_open_path(map, tag_injector_menu.maps[map].mcc, tag_injector_menu.maps[map].mcc ?
+		mcc_maps_level_name(tag_injector_menu.maps[map].mcc_index) :
+		custom_edition_maps_level_name(tag_injector_menu.maps[map].display_index));
+}
+
+/* ---------- a profile made again from its maps (tag_rebuild.c)
+
+A map opened by its file, as MAPS opens one, and its tags of a group and
+path taken out into a profile, as MAPS takes them (their source noted as
+the map's): the same bundle, byte for byte, as a map of that version gives
+anyone */
+
+boolean tag_injector_extract_begin(
+	char const *path,
+	boolean mcc,
+	char const *level_name)
+{
+	tag_injector_map_close();
+	if (!path || strlen(path) >= sizeof(tag_injector_menu.path))
+		return FALSE;
+	snprintf(tag_injector_menu.path, sizeof(tag_injector_menu.path), "%s", path);
+	return menu_map_open_path(MAXIMUM_TAG_INJECTOR_MAPS, mcc, level_name);
+}
+
+boolean tag_injector_extract_tag(
+	long profile,
+	unsigned long group,
+	char const *tag_path,
+	char *reason,
+	long reason_size)
+{
+	char wanted[256];
+	char const *mark = strchr(tag_path, '#');
+	short category;
+	long index;
+
+	reason_set(reason, reason_size, "");
+	if (tag_injector_menu.opened == NONE)
+	{
+		reason_set(reason, reason_size, "The map is not open.");
+		return FALSE;
+	}
+	/* (hands, named "path#map": their path) */
+	snprintf(wanted, sizeof(wanted), "%.*s", mark ? (int)(mark - tag_path) : 255, tag_path);
+	for (category = 0; category < NUMBER_OF_TAG_INJECTOR_CATEGORIES; category++)
+	{
+		for (index = 0; index < tag_injector_menu.tag_counts[category]; index++)
+		{
+			long absolute = tag_injector_menu.tags[category][index];
+
+			if ((unsigned long)tag_injector_menu.header->instances[absolute].group_tag == group &&
+				!_stricmp(menu_tag_name(absolute), wanted) && tag_injector_category_addable(category))
+			{
+				return tag_injector_tag_add(profile, category, index, NULL, reason, reason_size);
+			}
+		}
+	}
+	reason_set(reason, reason_size, "The map has no such tag.");
+	return FALSE;
+}
+
+void tag_injector_extract_end(
+	void)
+{
+	tag_injector_map_close();
 }
 
 void tag_injector_map_close(
@@ -4674,7 +4756,10 @@ boolean tag_injector_profile_store_next(
 			stored = bytes && port_tag_profiles_bundle_read_at(handle, 0, bytes, size);
 			if (handle != NONE)
 				port_tag_profiles_bundle_close(handle);
+			/* (a downloaded profile's too: kept as it was, byte for byte) */
+			port_tag_profiles_downloaded_writes(1);
 			stored = stored && profile_bundle_add(profile, map, group_tag, name, bytes, size);
+			port_tag_profiles_downloaded_writes(0);
 			if (bytes)
 				free(bytes);
 			if (!stored)
@@ -5741,6 +5826,14 @@ void tag_injector_tick(
 	{
 		sources_found = TRUE;
 		profiles_sources_find();
+	}
+	/* (the profiles on the community server: tag_publish.c) */
+	{
+		extern void tag_publish_tick(void);
+		extern void tag_rebuild_tick(void);
+
+		tag_publish_tick();
+		tag_rebuild_tick();
 	}
 	if (!tag_injector_level.notice_lines)
 		return;

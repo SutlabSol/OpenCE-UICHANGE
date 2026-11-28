@@ -91,6 +91,14 @@ boolean tag_injector_map_mcc(
 /* Loads a map's tags, as the game would play them, to list them and take
 them out; FALSE after logging why. Opening another, or
 tag_injector_map_close, lets it go. The map open, or NONE. */
+/* (tag_rebuild.c) a map opened by its file (a Custom Edition map's, or an
+MCC map's), as MAPS opens one, its level name the one the profile names it
+by; a tag of its group and path ("path#map" a map's hands) taken out into a
+profile as MAPS takes it (FALSE, and why, if it cannot be); and the map
+closed. */
+boolean tag_injector_extract_begin(char const *path, boolean mcc, char const *level_name);
+boolean tag_injector_extract_tag(long profile, unsigned long group, char const *tag_path, char *reason, long reason_size);
+void tag_injector_extract_end(void);
 boolean tag_injector_map_open(
 	short map);
 void tag_injector_map_close(

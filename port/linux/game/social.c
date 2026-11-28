@@ -90,7 +90,7 @@ the players and their records social_menu.c's.
 
 void platform_log(char const *format, ...);
 /* port/linux/src/port_tag_profiles.c's: the Tag Injector's profiles made here are this account's */
-void port_tag_profiles_owner_set(char const *code);
+void port_tag_profiles_owner_set(char const *public_id, char const *private_code);
 const char *platform_data_root(void);
 /* (a host path, under the data folder: network_replay.c's) */
 FILE *platform_fopen_host(char const *path, char const *mode);
@@ -323,6 +323,19 @@ void social_account_name_take(
 	social_name_take(answer, "account.");
 }
 
+/* the Tag Injector's profiles made here: this account's, by its public id
+(the answer's account.publicId: none from a server before it, the profiles
+then of no owner yet) */
+static void social_tag_profiles_owner(
+	char const *answer)
+{
+	char public_id[SOCIAL_CODE_SIZE + 8];
+
+	social_answer_text(answer, "account.publicId", public_id, sizeof(public_id));
+	if (public_id[0])
+		port_tag_profiles_owner_set(public_id, social.code);
+}
+
 boolean social_account_code_take(
 	char const *answer)
 {
@@ -333,7 +346,7 @@ boolean social_account_code_take(
 		return FALSE;
 	platform_log("social: the account's code is now %s", code);
 	csstrncpy(social.code, code, sizeof(social.code) - 1);
-	port_tag_profiles_owner_set(social.code);
+	social_tag_profiles_owner(answer);
 	/* (an answer that joined another install's account has its totals and skulls) */
 	social_answer_totals(answer);
 	social_sync_answer(answer);
@@ -878,7 +891,7 @@ static void social_hello_update(
 					platform_log("social: the account is %s", code);
 				csstrncpy(social.code, code, sizeof(social.code) - 1);
 				/* (the Tag Injector's profiles made here are this account's) */
-				port_tag_profiles_owner_set(social.code);
+				social_tag_profiles_owner(social.answer);
 				/* (the web's tab closing says the account went offline: the
 				Quit there only reloads the page) */
 				community_net_close_beacon("/presence/offline");

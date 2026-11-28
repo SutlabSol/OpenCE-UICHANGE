@@ -228,6 +228,16 @@ enum
 	maps, or tags added after them). A build without it (upstream's) drops it
 	as a kind it does not know, and takes the host's indices as its own */
 	_distributed_message_tag_table = 169,
+	/* share v2 (port/linux/game/tag_share2.c): the host's share's manifest
+	(its owner's identity, and its tags' groups, paths, maps and
+	fingerprints), in parts, to a client before the share is told
+	(_distributed_message_tag_share); a client's ask for the tags of it it
+	has not got; and the host's answer, the archive of them (a delta) to
+	download. A build without them (upstream's, or one before) drops them,
+	and downloads the share whole */
+	_distributed_message_tag_manifest = 170,
+	_distributed_message_tag_delta_request = 171,
+	_distributed_message_tag_delta_offer = 172,
 
 	NUMBER_OF_DISTRIBUTED_MESSAGES
 };

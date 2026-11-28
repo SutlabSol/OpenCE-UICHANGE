@@ -231,6 +231,22 @@ static int meta_read(struct port_tag_meta *meta, const char *folder_path)
 	meta->copied_revision = (long)meta_integer(result.toptab, "copied_revision", 0);
 	meta_copy(meta->share, sizeof(meta->share), meta_text(result.toptab, "share"));
 	meta->revision = (long)meta_integer(result.toptab, "revision", 1);
+	{
+		toml_datum_t unreliable = toml_get(result.toptab, "unreliable");
+
+		meta->unreliable = unreliable.type == TOML_BOOLEAN && unreliable.u.boolean;
+	}
+	meta_copy(meta->published, sizeof(meta->published), meta_text(result.toptab, "published"));
+	meta->published_revision = (long)meta_integer(result.toptab, "published_revision", 0);
+	meta->update_revision = (long)meta_integer(result.toptab, "update_revision", 0);
+	{
+		toml_datum_t boosted = toml_get(result.toptab, "boosted");
+
+		meta->boosted = boosted.type == TOML_BOOLEAN && boosted.u.boolean;
+	}
+	/* (an old format share's, whatever its file says) */
+	if (!strcmp(meta->origin, "imported"))
+		meta->unreliable = 1;
 	if (meta->revision < 1)
 		meta->revision = 1;
 	meta->created = (unsigned long)meta_integer(result.toptab, "created", 0);
@@ -343,6 +359,17 @@ int port_tag_meta_write(const struct port_tag_meta *meta, const char *folder_pat
 	}
 	if (written && meta->share[0])
 		written = meta_append_pair(&text, &length, &capacity, "share", meta->share);
+	if (written && meta->unreliable)
+		written = meta_append(&text, &length, &capacity, "unreliable = true\n");
+	if (written && meta->published[0])
+	{
+		written = meta_append_pair(&text, &length, &capacity, "published", meta->published) &&
+			meta_append_number(&text, &length, &capacity, "published_revision", (unsigned long)meta->published_revision);
+	}
+	if (written && meta->boosted)
+		written = meta_append(&text, &length, &capacity, "boosted = true\n");
+	if (written && meta->update_revision)
+		written = meta_append_number(&text, &length, &capacity, "update_revision", (unsigned long)meta->update_revision);
 	written = written && meta_append_number(&text, &length, &capacity, "revision", (unsigned long)meta->revision) &&
 		meta_append_number(&text, &length, &capacity, "created", meta->created) &&
 		meta_append_number(&text, &length, &capacity, "modified", meta->modified);
@@ -409,6 +436,7 @@ int port_tag_meta_sync(struct port_tag_meta *meta, const char *folder_path, cons
 		port_tag_meta_random_digits(meta->id, PORT_TAG_META_ID_DIGITS / 2);
 		meta_copy(meta->origin, sizeof(meta->origin), imported_share && imported_share[0] ? "imported" : "local");
 		meta_copy(meta->share, sizeof(meta->share), imported_share);
+		meta->unreliable = imported_share && imported_share[0];
 		meta->revision = 1;
 		meta->created = meta_now();
 		meta->modified = meta->created;
@@ -490,10 +518,58 @@ int port_tag_meta_owner_fill(struct port_tag_meta *meta, const char *folder_path
 	return port_tag_meta_write(meta, folder_path);
 }
 
+int port_tag_meta_owner_replace(struct port_tag_meta *meta, const char *folder_path, const char *from, const char *to)
+{
+	int changed = 0;
+	int author;
+
+	if (!from || !from[0] || !to || !to[0])
+		return 0;
+	if (!strcmp(meta->owner, from))
+	{
+		meta_copy(meta->owner, sizeof(meta->owner), to);
+		changed = 1;
+	}
+	for (author = 0; author < meta->author_count; author++)
+	{
+		if (!strcmp(meta->authors[author], from))
+		{
+			meta_copy(meta->authors[author], sizeof(meta->authors[0]), to);
+			changed = 1;
+		}
+	}
+	return changed && port_tag_meta_write(meta, folder_path);
+}
+
+int port_tag_meta_identity_set(struct port_tag_meta *meta, const char *folder_path, const char *id,
+	const char *owner, const char *const *authors, int author_count, long revision, int unreliable, const char *share)
+{
+	int author;
+
+	if (!id || strlen(id) != PORT_TAG_META_ID_DIGITS || !meta_digits(id, PORT_TAG_META_ID_DIGITS))
+		return 0;
+	meta_copy(meta->id, sizeof(meta->id), id);
+	meta_copy(meta->origin, sizeof(meta->origin), "downloaded");
+	meta_copy(meta->owner, sizeof(meta->owner), owner);
+	meta->author_count = 0;
+	for (author = 0; authors && author < author_count; author++)
+		meta_author_add(meta, authors[author]);
+	if (!meta->author_count)
+		meta_author_add(meta, owner);
+	meta->copied_from[0] = 0;
+	meta->copied_revision = 0;
+	meta_copy(meta->share, sizeof(meta->share), share);
+	meta->revision = revision > 0 ? revision : 1;
+	meta->unreliable = unreliable != 0;
+	meta->modified = meta_now();
+	return port_tag_meta_write(meta, folder_path);
+}
+
 int port_tag_meta_imported(struct port_tag_meta *meta, const char *folder_path, const char *share)
 {
 	meta_copy(meta->origin, sizeof(meta->origin), "imported");
 	meta_copy(meta->share, sizeof(meta->share), share);
+	meta->unreliable = 1;
 	meta->owner[0] = 0;
 	meta->author_count = 0;
 	return port_tag_meta_write(meta, folder_path);
@@ -509,6 +585,12 @@ int port_tag_meta_copied(struct port_tag_meta *meta, const char *folder_path,
 	meta_copy(meta->copied_from, sizeof(meta->copied_from), original->id);
 	meta->copied_revision = original->revision;
 	meta->share[0] = 0;
+	meta->published[0] = 0;
+	meta->published_revision = 0;
+	meta->boosted = 0;
+	meta->update_revision = 0;
+	/* (an old format share's copy, and its copies, stay unreliable) */
+	meta->unreliable = original->unreliable || !strcmp(original->origin, "imported");
 	/* (everyone whose it was, then the copy's owner) */
 	meta->author_count = 0;
 	for (author = 0; author < original->author_count; author++)

@@ -52,6 +52,7 @@ community server's answers.
 #include "social.h"
 #include "social_chat.h"
 #include "social_creator.h"
+#include "tag_publish.h"
 #include "social_menu.h"
 #include "social_sync.h"
 #include "platform_icons.h"
@@ -2907,22 +2908,54 @@ static real card_creator_layout(
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
 
-	/* the file share, where the medals are on the service record (as tall) */
+	/* the tag profiles they published and boosted (tag_publish.c), where the
+	medals are on the service record (as tall) */
 	{
 		short per_row = (short)MAX((right - left) / SOCIAL_CARD_MEDAL_SPACE, 1);
 		real const area = ((NUMBER_OF_CAMPAIGN_MEDALS + per_row - 1) / per_row) * (SOCIAL_CARD_MEDAL_SIZE + 4.0f);
+		real const middle = (left + right) / 2.0f;
+		short const lines = (short)MAX(area / row - 1.0f, 1.0f);
+		short kind;
 
+		tag_publish_player_want(player->code);
 		if (draw)
 		{
 			card_color(&color, 0.95f, 0.95f, 0.95f);
-			campaign_score_panel_text(panel, "FILE SHARE", NULL, left, right, y, 1.0f, _campaign_score_text_left, &color);
+			campaign_score_panel_text(panel, "TAG PROFILES", NULL, left, middle - SOCIAL_CARD_HALF_GAP, y, 1.0f,
+				_campaign_score_text_left, &color);
+			campaign_score_panel_text(panel, "RECOMMENDED", NULL, middle + SOCIAL_CARD_HALF_GAP, right, y, 1.0f,
+				_campaign_score_text_left, &color);
 		}
 		y += row + 2.0f;
-		if (draw)
+		for (kind = 0; draw && kind < 2; kind++)
 		{
-			card_color(&color, 0.6f, 0.66f, 0.75f);
-			campaign_score_panel_text(panel, "COMING SOON", NULL, left, right, y + (area - panel->line_height) / 2.0f,
-				1.0f, _campaign_score_text_center, &color);
+			real const x0 = kind ? middle + SOCIAL_CARD_HALF_GAP : left;
+			real const x1 = kind ? right : middle - SOCIAL_CARD_HALF_GAP;
+			short count = tag_publish_player_count(kind != 0);
+			short index;
+
+			if (!count)
+			{
+				card_color(&color, 0.6f, 0.66f, 0.75f);
+				campaign_score_panel_text(panel, !tag_publish_player_had(player->code) ? "..." :
+					kind ? "NONE BOOSTED" : "NONE PUBLISHED", NULL, x0, x1, y, 1.0f, _campaign_score_text_left, &color);
+				continue;
+			}
+			for (index = 0; index < count && index < lines; index++)
+			{
+				char const *name;
+				char const *owner;
+				long revision;
+				char value[48];
+
+				if (!tag_publish_player_entry(kind != 0, index, &name, &owner, &revision))
+					break;
+				if (kind)
+					snprintf(value, sizeof(value), "BY %.20s", owner);
+				else
+					snprintf(value, sizeof(value), "REV %ld", revision);
+				card_pair(panel, TRUE, x0, x1, y + row * index, name, value, FALSE);
+			}
 		}
 		y += area;
 	}
