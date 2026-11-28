@@ -89,6 +89,8 @@ the players and their records social_menu.c's.
 #include <string.h>
 
 void platform_log(char const *format, ...);
+/* port/linux/src/port_tag_profiles.c's: the Tag Injector's profiles made here are this account's */
+void port_tag_profiles_owner_set(char const *code);
 const char *platform_data_root(void);
 /* (a host path, under the data folder: network_replay.c's) */
 FILE *platform_fopen_host(char const *path, char const *mode);
@@ -331,6 +333,7 @@ boolean social_account_code_take(
 		return FALSE;
 	platform_log("social: the account's code is now %s", code);
 	csstrncpy(social.code, code, sizeof(social.code) - 1);
+	port_tag_profiles_owner_set(social.code);
 	/* (an answer that joined another install's account has its totals and skulls) */
 	social_answer_totals(answer);
 	social_sync_answer(answer);
@@ -874,6 +877,8 @@ static void social_hello_update(
 				if (strcmp(code, social.code))
 					platform_log("social: the account is %s", code);
 				csstrncpy(social.code, code, sizeof(social.code) - 1);
+				/* (the Tag Injector's profiles made here are this account's) */
+				port_tag_profiles_owner_set(social.code);
 				/* (the web's tab closing says the account went offline: the
 				Quit there only reloads the page) */
 				community_net_close_beacon("/presence/offline");

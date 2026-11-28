@@ -191,4 +191,40 @@ long port_tag_profiles_props_open(void);
 long port_tag_profiles_shared_import(const char *id);
 long port_tag_profiles_shared_import_all(void);
 
+/* A profile's identity (port_tag_meta.h), kept beside its profile.toml in
+profile.meta.toml, which a scan reads, or makes for a profile of a build
+before it (its profile.toml never changed for it): its id, its owner (an
+account's social code, "" until known), its revision (one more each time a
+scan finds its tags changed), its origin ("local", "copy" or "imported"), the
+profile it is a copy of and at which revision, and its authors (everyone
+whose it was, then its owner). "" and 0 for a profile of no identity (a
+shared, baked or props one). */
+const char *port_tag_profiles_id(long profile);
+const char *port_tag_profiles_owner(long profile);
+long port_tag_profiles_revision(long profile);
+const char *port_tag_profiles_origin(long profile);
+const char *port_tag_profiles_copied_from(long profile, long *revision);
+int port_tag_profiles_author_count(long profile);
+const char *port_tag_profiles_author(long profile, int author);
+/* this install's account's social code, once the server says it: the owner
+of the profiles made here, and of those made before it was known */
+void port_tag_profiles_owner_set(const char *code);
+/* a tag's fingerprint: 32 hex digits of a BLAKE2b of its bundle's bytes,
+taken when first wanted and kept in the meta until its file changes. 0 for a
+stock tag, or one whose bundle cannot be read (digits "") */
+int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size);
+/* where a tag came from: `source` "custom" (a Custom Edition map), "stock"
+(the campaign's), "mcc" (an MCC map) or "unknown"; the map's file name, its
+version (8 hex digits, map_share_hash_version's), its share hash (64 hex
+digits) and its Steam Workshop item, each "" when not known; and how it was
+found (port_tag_meta.h's match: "extracted", "name", "none", "ambiguous", or
+"" before it was looked for). _set writes the meta; 0 if it cannot */
+int port_tag_profiles_tag_source_set(long profile, long tag, const char *source, const char *map_file,
+	const char *map_version, const char *map_hash, const char *workshop, const char *match);
+const char *port_tag_profiles_tag_source(long profile, long tag, const char **map_file, const char **map_version);
+const char *port_tag_profiles_tag_match(long profile, long tag);
+/* whether a tag's bundle was taken out of an MCC map (its header's flag): 1,
+0 for a Custom Edition map's, -1 when it cannot be read (or a stock tag) */
+int port_tag_profiles_tag_from_mcc(long profile, long tag);
+
 #endif

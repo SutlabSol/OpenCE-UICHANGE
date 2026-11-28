@@ -96,10 +96,12 @@ machine's, and a network game's machines must have the same tag table.
 #include "effects/particle_system_definitions.h"
 #include "effects/particles.h"
 #include "interface/hud_messaging.h"
+#include "interface/ui_widget.h" /* main_menu_is_active */
 #include "interface/unit_hud_interface_definition.h"
 #include "cache_file_formats.h"
 #include "custom_edition_cache.h"
 #include "custom_edition_maps.h"
+#include "map_share.h"
 #include "mcc_cache.h"
 #include "mcc_maps.h"
 #include "mcc_tag_bundle.h"
@@ -518,6 +520,13 @@ unsigned long port_tag_profiles_tag_group(long profile, long tag);
 char const *port_tag_profiles_tag_name(long profile, long tag);
 long port_tag_profiles_tag_find(long profile, unsigned long group, char const *name);
 long port_tag_profiles_tag_find_from(long profile, unsigned long group, char const *name, char const *map);
+int port_tag_profiles_tag_source_set(long profile, long tag, char const *source, char const *map_file,
+	char const *map_version, char const *map_hash, char const *workshop, char const *match);
+char const *port_tag_profiles_tag_source(long profile, long tag, char const **map_file, char const **map_version);
+char const *port_tag_profiles_tag_match(long profile, long tag);
+int port_tag_profiles_tag_from_mcc(long profile, long tag);
+char const *port_tag_profiles_origin(long profile);
+unsigned long system_milliseconds(void);
 int port_tag_profiles_tag_is_stock(long profile, long tag);
 long port_tag_profiles_tag_add_stock(long profile, unsigned long group, char const *name);
 int port_tag_profiles_tag_enabled(long profile, long tag);
@@ -1547,6 +1556,293 @@ static boolean tag_injector_store_failed(
 	return failed;
 }
 
+/* (a tag just taken out of the map open) where it came from, in its
+profile's identity (port_tag_meta.h): the map's file, its version and share
+hash (a Custom Edition map's: map_share_map_hash's, kept for the run), or an
+MCC map's Steam Workshop item (mcc_maps\<item>\<name>); so that a profile
+can be made again from its maps */
+static void menu_tag_source_note(
+	long profile,
+	unsigned long group_tag,
+	char const *name)
+{
+	long tag = port_tag_profiles_tag_find_from(profile, group_tag, name, tag_injector_menu.map_name);
+	char const *leaf = tag_injector_menu.path;
+	char const *character;
+	char version[12] = "";
+	char hash_text[2 * MAP_SHARE_HASH_BYTES + 1] = "";
+	char workshop[24] = "";
+	char file[128];
+
+	if (tag == NONE)
+		return;
+	for (character = tag_injector_menu.path; *character; character++)
+	{
+		if (*character == '/' || *character == '\\')
+			leaf = character + 1;
+	}
+	snprintf(file, sizeof(file), "%s", leaf);
+	if (tag_injector_menu.mcc_open)
+	{
+		/* (its Workshop item: the folder after mcc_maps, its digits) */
+		char const *item = strpbrk(tag_injector_menu.path, "/\\");
+		short length = 0;
+
+		if (item)
+		{
+			item++;
+			while (item[length] >= '0' && item[length] <= '9' && length < (short)sizeof(workshop) - 1)
+				length++;
+			if (length && (item[length] == '/' || item[length] == '\\'))
+				snprintf(workshop, sizeof(workshop), "%.*s", (int)length, item);
+		}
+	}
+	else
+	{
+		byte hash[MAP_SHARE_HASH_BYTES];
+
+		if (map_share_map_hash(tag_injector_menu.path, hash))
+		{
+			short index;
+
+			for (index = 0; index < MAP_SHARE_HASH_BYTES; index++)
+				snprintf(hash_text + 2 * index, 3, "%02x", hash[index]);
+			snprintf(version, sizeof(version), "%08lX", map_share_hash_version(hash));
+		}
+	}
+	port_tag_profiles_tag_source_set(profile, tag, tag_injector_menu.mcc_open ? "mcc" : "custom", file, version,
+		hash_text, workshop, "extracted");
+}
+
+/* ---------- the profiles' sources, found once
+
+A profile made before its tags' sources were kept (port_tag_meta.h) names
+each tag's map by its name alone. Each of a profile of this machine's own
+tags not yet looked for is found, once, in the maps here: the Custom Edition
+map of that name (custom_edition_map_file_path) and every MCC map of that
+name, each counted only when its tags have the tag's group and path (read
+without loading it). One such map is the tag's source; none, or more than
+one (a campaign mod's a10 and another's), leaves it unknown, and says so.
+A bundle says whether it was taken out of an MCC map: only maps of its kind
+are looked at.
+Not the profiles of network games (imported, or " online" in their names):
+their maps were the host's, and a map of the same name here may be another */
+
+#define SOURCE_LOOK_TAGS 256
+
+struct source_look
+{
+	unsigned long groups[SOURCE_LOOK_TAGS];
+	char names[SOURCE_LOOK_TAGS][256];
+	boolean found[SOURCE_LOOK_TAGS];
+	short count;
+};
+
+static int source_look_visit(
+	void *context,
+	unsigned long group_tag,
+	char const *name)
+{
+	struct source_look *look = (struct source_look *)context;
+	short index;
+
+	for (index = 0; name && index < look->count; index++)
+	{
+		if (!look->found[index] && look->groups[index] == group_tag && !_stricmp(look->names[index], name))
+			look->found[index] = TRUE;
+	}
+	return 1;
+}
+
+static boolean source_look_text_has(
+	char const *text,
+	char const *word)
+{
+	size_t length = strlen(word);
+
+	for (; text && *text; text++)
+	{
+		if (!_strnicmp(text, word, length))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* the tags of one map's name of a profile, still unknown, looked for */
+static void profile_sources_look(
+	long profile,
+	char const *map,
+	long const *tags,
+	short tag_count)
+{
+	static struct source_look look;
+	short ce_found[SOURCE_LOOK_TAGS];
+	short mcc_found[SOURCE_LOOK_TAGS];
+	short mcc_first[SOURCE_LOOK_TAGS];
+	/* (1 an MCC map's bundle, 0 a Custom Edition map's, -1 not known) */
+	signed char from_mcc[SOURCE_LOOK_TAGS];
+	char ce_path[256];
+	boolean ce = custom_edition_map_file_path(map, ce_path);
+	short mcc_count = mcc_maps_count(FALSE);
+	short index;
+	short map_index;
+
+	look.count = 0;
+	for (index = 0; index < tag_count && look.count < SOURCE_LOOK_TAGS; index++)
+	{
+		char const *name = port_tag_profiles_tag_name(profile, tags[index]);
+		char const *mark = strchr(name, '#');
+
+		/* (hands, named "path#map": their path) */
+		look.groups[look.count] = port_tag_profiles_tag_group(profile, tags[index]);
+		snprintf(look.names[look.count], sizeof(look.names[0]), "%.*s", mark ? (int)(mark - name) : 255, name);
+		ce_found[look.count] = 0;
+		mcc_found[look.count] = 0;
+		from_mcc[look.count] = (signed char)port_tag_profiles_tag_from_mcc(profile, tags[index]);
+		mcc_first[look.count] = NONE;
+		look.count++;
+	}
+	if (ce)
+	{
+		memset(look.found, 0, sizeof(look.found));
+		custom_edition_map_tag_names_walk(map, source_look_visit, &look);
+		for (index = 0; index < look.count; index++)
+			ce_found[index] = look.found[index] ? 1 : 0;
+	}
+	for (map_index = 0; map_index < mcc_count; map_index++)
+	{
+		char const *level_name = mcc_maps_level_name(map_index);
+
+		if (!level_name || _stricmp(tag_name_strip_path(level_name), map))
+			continue;
+		memset(look.found, 0, sizeof(look.found));
+		mcc_cache_tag_names_walk(level_name, source_look_visit, &look);
+		for (index = 0; index < look.count; index++)
+		{
+			if (!look.found[index])
+				continue;
+			if (mcc_first[index] == NONE)
+				mcc_first[index] = map_index;
+			mcc_found[index]++;
+		}
+	}
+	for (index = 0; index < look.count; index++)
+	{
+		long tag = tags[index];
+		short candidates;
+
+		/* (only the maps of its bundle's kind) */
+		if (from_mcc[index] == 1)
+			ce_found[index] = 0;
+		else if (from_mcc[index] == 0)
+			mcc_found[index] = 0;
+		candidates = (short)(ce_found[index] + mcc_found[index]);
+
+		if (candidates != 1)
+		{
+			port_tag_profiles_tag_source_set(profile, tag, "unknown", "", "", "", "",
+				candidates ? "ambiguous" : "none");
+			error(_error_silent, "tag injector: %s of %s: %s", look.names[index], map,
+				candidates ? "more than one map of that name here has it: its source is left unknown" :
+					"no map of that name here has it: its source is left unknown");
+			continue;
+		}
+		if (ce_found[index])
+		{
+			char const *leaf = ce_path;
+			char const *character;
+			byte hash[MAP_SHARE_HASH_BYTES];
+			char hash_text[2 * MAP_SHARE_HASH_BYTES + 1] = "";
+			char version[12] = "";
+
+			for (character = ce_path; *character; character++)
+			{
+				if (*character == '/' || *character == '\\')
+					leaf = character + 1;
+			}
+			if (map_share_map_hash(ce_path, hash))
+			{
+				short byte_index;
+
+				for (byte_index = 0; byte_index < MAP_SHARE_HASH_BYTES; byte_index++)
+					snprintf(hash_text + 2 * byte_index, 3, "%02x", hash[byte_index]);
+				snprintf(version, sizeof(version), "%08lX", map_share_hash_version(hash));
+			}
+			port_tag_profiles_tag_source_set(profile, tag, "custom", leaf, version, hash_text, "", "name");
+		}
+		else
+		{
+			char const *level_name = mcc_maps_level_name(mcc_first[index]);
+
+			port_tag_profiles_tag_source_set(profile, tag, "mcc", level_name ? tag_name_strip_path(level_name) : map,
+				"", "", mcc_maps_item_id(mcc_first[index]), "name");
+		}
+	}
+}
+
+/* every profile's tags of no source yet, looked for (see above) */
+static void profiles_sources_find(
+	void)
+{
+	long profile_count = port_tag_profiles_scan();
+	long profile;
+	long found = 0;
+	unsigned long started = system_milliseconds();
+
+	for (profile = 0; profile < profile_count; profile++)
+	{
+		long tag_count = port_tag_profiles_tag_count(profile);
+		long pending[SOURCE_LOOK_TAGS];
+		boolean done[SOURCE_LOOK_TAGS];
+		short pending_count = 0;
+		long tag;
+		short first;
+
+		if ((strcmp(port_tag_profiles_origin(profile), "local") && strcmp(port_tag_profiles_origin(profile), "copy")) ||
+			source_look_text_has(port_tag_profiles_folder(profile), "online") ||
+			source_look_text_has(port_tag_profiles_name(profile), "online"))
+		{
+			continue;
+		}
+		for (tag = 0; tag < tag_count && pending_count < SOURCE_LOOK_TAGS; tag++)
+		{
+			if (port_tag_profiles_tag_is_stock(profile, tag) || port_tag_profiles_tag_match(profile, tag)[0] ||
+				strcmp(port_tag_profiles_tag_source(profile, tag, NULL, NULL), "unknown") ||
+				!port_tag_profiles_tag_map(profile, tag)[0])
+			{
+				continue;
+			}
+			done[pending_count] = FALSE;
+			pending[pending_count++] = tag;
+		}
+		/* (a map's tags together: its file read once) */
+		for (first = 0; first < pending_count; first++)
+		{
+			long of_map[SOURCE_LOOK_TAGS];
+			short of_map_count = 0;
+			char map[64];
+			short other;
+
+			if (done[first])
+				continue;
+			snprintf(map, sizeof(map), "%s", port_tag_profiles_tag_map(profile, pending[first]));
+			for (other = first; other < pending_count; other++)
+			{
+				if (!done[other] && !_stricmp(port_tag_profiles_tag_map(profile, pending[other]), map))
+				{
+					of_map[of_map_count++] = pending[other];
+					done[other] = TRUE;
+				}
+			}
+			profile_sources_look(profile, map, of_map, of_map_count);
+			found += of_map_count;
+		}
+	}
+	if (found)
+		error(_error_silent, "tag injector: looked for the sources of %ld tags in %lu ms", found,
+			system_milliseconds() - started);
+}
+
 /* adds a bundle to a profile, kept as port_tag_store.c keeps it: its file
 data's regions found by loading a copy of its tags; FALSE after logging why */
 static boolean profile_bundle_add(
@@ -2488,6 +2784,8 @@ boolean tag_injector_tag_add(
 		added = report.status == _tag_bundle_status_ok &&
 			profile_bundle_add(profile, tag_injector_menu.map_name, (unsigned long)header->instances[absolute].group_tag,
 				entry, buffer.bytes, buffer.size);
+		if (added)
+			menu_tag_source_note(profile, (unsigned long)header->instances[absolute].group_tag, entry);
 	}
 	if (report.status != _tag_bundle_status_ok)
 	{
@@ -2544,6 +2842,7 @@ boolean tag_injector_tag_add(
 		{
 			error(_error_silent, "tag injector: took %s out of %s with %s: %ld tags, %lu bytes", carried_name,
 				tag_injector_menu.map_name, name, report.tag_count, report.size);
+			menu_tag_source_note(profile, group_tag, carried_name);
 			if (carried)
 				(*carried)++;
 		}
@@ -2589,6 +2888,7 @@ boolean tag_injector_tag_add(
 		{
 			error(_error_silent, "tag injector: took %s's hands %s out of %s: %ld tags, %lu bytes", name, hands_name,
 				tag_injector_menu.map_name, report.tag_count, report.size);
+			menu_tag_source_note(profile, GBXMODEL_GROUP_TAG, hands_name);
 			if (carried)
 				(*carried)++;
 		}
@@ -5431,9 +5731,17 @@ void tag_injector_tags_unloaded(
 void tag_injector_tick(
 	void)
 {
+	static boolean sources_found;
 	short local_player_index;
 	short line;
 
+	/* (once a run, in the main menu once its maps' list is made: every
+	profile given its identity, and its tags their sources) */
+	if (!sources_found && main_menu_is_active() && custom_edition_maps_scan_poll())
+	{
+		sources_found = TRUE;
+		profiles_sources_find();
+	}
 	if (!tag_injector_level.notice_lines)
 		return;
 	/* (the HUD is not drawn in a cutscene, and its messages go before it

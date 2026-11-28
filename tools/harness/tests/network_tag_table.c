@@ -29,6 +29,8 @@ static void distributed_send_to_machine_reliably(long machine, void *data, byte 
     sent_sizes[sent_count++] = size;
     sent_machine = machine;
 }
+/* (the game's free, cseries.h's match_free: NULL is refused) */
+static void game_free(void *pointer) { CHECK(pointer != NULL, "free(NULL): the game's free refuses it"); free(pointer); }
 /* (a replay's recording: its records kept as they are written) */
 #define DISTRIBUTED_RECORDER_MACHINE 16
 enum { _network_replay_datagram = 1, _network_replay_reliable };
@@ -45,7 +47,9 @@ static void network_replay_record(byte kind, void const *data, long size)
     memcpy(recorded[recorded_count], data, (size_t)size);
     recorded_sizes[recorded_count++] = (word)size;
 }
+#define free(pointer) game_free(pointer)
 #include "under_test.inc"
+#undef free
 
 /* the tables: each tag a group, a path and a datum */
 #define TABLE_MAXIMUM 1300

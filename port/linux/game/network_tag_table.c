@@ -137,12 +137,21 @@ static int tag_table_pair_compare(
 	return left->index < right->index ? -1 : left->index > right->index ? 1 : 0;
 }
 
+/* lets go of an allocation: none is none (the game's free, cseries.h's
+match_free, refuses NULL, as the C library's does not) */
+static void tag_table_release(
+	void *pointer)
+{
+	if (pointer)
+		free(pointer);
+}
+
 static void tag_table_free(
 	void)
 {
-	free(tag_table.host);
-	free(tag_table.host_to_local);
-	free(tag_table.local_to_host);
+	tag_table_release(tag_table.host);
+	tag_table_release(tag_table.host_to_local);
+	tag_table_release(tag_table.local_to_host);
 	memset(&tag_table, 0, sizeof(tag_table));
 }
 
@@ -192,10 +201,10 @@ static void tag_table_build(
 	tag_table.local_to_host = (long *)malloc((size_t)local_count * sizeof(long));
 	if (!host_pairs || !local_pairs || !tag_table.host_to_local || !tag_table.local_to_host)
 	{
-		free(host_pairs);
-		free(local_pairs);
-		free(tag_table.host_to_local);
-		free(tag_table.local_to_host);
+		tag_table_release(host_pairs);
+		tag_table_release(local_pairs);
+		tag_table_release(tag_table.host_to_local);
+		tag_table_release(tag_table.local_to_host);
 		tag_table.host_to_local = NULL;
 		tag_table.local_to_host = NULL;
 		error(_error_silent, "network tags: no memory for the host's table (%ld tags): its tags are taken as this "
@@ -235,8 +244,8 @@ static void tag_table_build(
 			local_index++;
 		}
 	}
-	free(host_pairs);
-	free(local_pairs);
+	tag_table_release(host_pairs);
+	tag_table_release(local_pairs);
 	tag_table.local_count = local_count;
 	tag_table.translating = TRUE;
 	tag_table.found = 0;

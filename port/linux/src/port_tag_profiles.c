@@ -88,11 +88,13 @@ beginning with a dot).
 
 #include "platform.h"
 #include "port_config.h"
+#include "port_tag_meta.h"
 #include "port_tag_mp_profiles.h"
 #include "port_tag_profiles.h"
 #include "port_tag_store.h"
 #include "posix.h"
 #include "tomlc17.h"
+#include "monocypher.h"
 
 #include <SDL3/SDL.h>
 #include <errno.h>
@@ -185,6 +187,8 @@ struct tag_profile_tag
 	and whether that is a tag file (port_tag_store.c) */
 	unsigned long size;
 	unsigned long file_size;
+	/* (its file's modification time, seconds: port_tag_meta.c's) */
+	unsigned long file_time;
 	int stored;
 	/* a stock tag: the campaign's, of no file (its map "stock"...) */
 	int stock;
@@ -198,6 +202,8 @@ struct tag_profile
 	long tag_count;
 	/* its pack's bytes, as the scan found them */
 	unsigned long pack_size;
+	/* its identity (port_tag_meta.h): a profile found by a scan's alone */
+	struct port_tag_meta meta;
 };
 
 /* ---------- globals */
@@ -214,6 +220,9 @@ static struct
 	/* (the props are looked for once a run: 1 tried) */
 	int props_tried;
 	unsigned long scans;
+	/* this install's account (its social code), which a profile made here is
+	owned by: "" until the server says it (port_tag_profiles_owner_set) */
+	char owner[PORT_TAG_META_CODE_LENGTH];
 	/* the bundles a level reads from, whatever profiles are found meanwhile:
 	a bundle's file, or a tag file's handle (port_tag_store.c), plus one
 	(0: none) */
@@ -230,6 +239,9 @@ static char lower(char character)
 }
 
 static int names_compare_length(const char *first, const char *second, size_t length);
+static unsigned long tag_signature(const struct tag_profile_tag *found);
+static void shared_root(char *path, size_t size);
+static void profile_meta_sync(struct tag_profile *profile, const char *root);
 
 static int names_compare(const char *first, const char *second)
 {
@@ -504,6 +516,7 @@ static void profile_dispose(struct tag_profile *profile)
 	for (index = 0; profile->tags && index < profile->tag_count; index++)
 		free(profile->tags[index].edits);
 	free(profile->tags);
+	port_tag_meta_dispose(&profile->meta);
 	memset(profile, 0, sizeof(*profile));
 }
 
@@ -639,6 +652,7 @@ static int profile_read(struct tag_profile *profile, const char *root, const cha
 			else if (posix_stat(bundle_path, &information) == 0 && !(information.flags & _posix_file_is_directory))
 			{
 				tag->file_size = information.size_high ? 0xFFFFFFFFUL : information.size_low;
+				tag->file_time = (unsigned long)information.modification_seconds;
 				tag->size = tag->stored ? port_tag_store_bundle_size(bundle_path) : tag->file_size;
 				if (!tag->size)
 					platform_log("tag injector: %s is not a tag file this build reads", bundle_path);
@@ -746,6 +760,14 @@ static int profile_write(const struct tag_profile *profile)
 	if (!written)
 		platform_log("tag injector: %s cannot be written", path);
 	free(text);
+	/* (a profile the scan found: its identity's tags as they are now) */
+	if (written && profile >= port_tag_profiles.profiles &&
+		profile < port_tag_profiles.profiles + port_tag_profiles.profile_count)
+	{
+		char root[MAXIMUM_PATH_LENGTH];
+
+		profile_meta_sync((struct tag_profile *)profile, profiles_root(root, sizeof(root)));
+	}
 	return written;
 }
 
@@ -789,6 +811,118 @@ static unsigned long profile_file_size(const struct tag_profile *profile, const 
 
 /* ---------- public code */
 
+/* the share a build before the downloaded profiles copied into the profiles
+as `folder` (" (online)"), as its marker beside the share says, into id: 0
+for none */
+static int shared_imported_from(const char *folder, char *id, size_t size)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+	char name[256];
+	void *directory;
+	int found = 0;
+	size_t extension = strlen(SHARED_IMPORTED_EXTENSION);
+
+	shared_root(root, sizeof(root));
+	directory = posix_directory_open(root);
+	while (!found && directory && posix_directory_next(directory, name, sizeof(name)))
+	{
+		char path[MAXIMUM_PATH_LENGTH];
+		size_t length = strlen(name);
+		size_t marked = 0;
+		char *text;
+
+		if (length <= extension || strcmp(name + length - extension, SHARED_IMPORTED_EXTENSION))
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", root, name);
+		text = config_file_read(path, &marked);
+		if (text && marked == strlen(folder) && !memcmp(text, folder, marked))
+		{
+			snprintf(id, size, "%.*s", (int)(length - extension), name);
+			found = 1;
+		}
+		free(text);
+	}
+	if (directory)
+		posix_directory_close(directory);
+	return found;
+}
+
+/* a profile's identity, read beside it, or made (port_tag_meta.c) */
+static void profile_meta_sync(struct tag_profile *profile, const char *root)
+{
+	char folder_path[MAXIMUM_PATH_LENGTH];
+	char share[64];
+	struct port_tag_meta_seen *seen =
+		profile->tag_count ? calloc((size_t)profile->tag_count, sizeof(*seen)) : NULL;
+	char meta_path[MAXIMUM_PATH_LENGTH];
+	struct posix_file_information information;
+	long index;
+
+	if (profile->tag_count && !seen)
+		return;
+	for (index = 0; index < profile->tag_count; index++)
+	{
+		const struct tag_profile_tag *tag = &profile->tags[index];
+
+		seen[index].group = tag->group;
+		seen[index].name = tag->name;
+		seen[index].map = tag->map;
+		seen[index].stock = tag->stock;
+		seen[index].settings = tag_signature(tag);
+	}
+	snprintf(folder_path, sizeof(folder_path), "%s/%s", root, profile->folder);
+	/* (each tag's file as it is now: a tag just added or written again is
+	not yet as the scan found it) */
+	for (index = 0; index < profile->tag_count; index++)
+	{
+		const struct tag_profile_tag *tag = &profile->tags[index];
+		char tag_path[MAXIMUM_PATH_LENGTH];
+
+		if (tag->stock || !tag->file[0])
+			continue;
+		snprintf(tag_path, sizeof(tag_path), "%s/%s", folder_path, tag->file);
+		if (posix_stat(tag_path, &information) == 0 && !(information.flags & _posix_file_is_directory))
+		{
+			seen[index].file_size = information.size_high ? 0xFFFFFFFFUL : information.size_low;
+			seen[index].file_time = (unsigned long)information.modification_seconds;
+		}
+	}
+	snprintf(meta_path, sizeof(meta_path), "%s/%s", folder_path, PORT_TAG_META_FILE);
+	share[0] = 0;
+	/* (an earlier build's copy of a share: only looked for once, as its meta
+	is made) */
+	if (posix_stat(meta_path, &information) != 0)
+		shared_imported_from(profile->folder, share, sizeof(share));
+	port_tag_meta_sync(&profile->meta, folder_path, profile->folder, seen, profile->tag_count,
+		port_tag_profiles.owner, share);
+	free(seen);
+}
+
+/* two profiles of one id: a folder copied whole, by an earlier build or by
+hand. The one whose meta was written for another folder is the copy (the
+later of the two when neither or both were), given an id of its own */
+static void profiles_meta_split(const char *root)
+{
+	long first, second;
+
+	for (first = 0; first < port_tag_profiles.profile_count; first++)
+	{
+		for (second = first + 1; second < port_tag_profiles.profile_count; second++)
+		{
+			struct tag_profile *one = &port_tag_profiles.profiles[first];
+			struct tag_profile *other = &port_tag_profiles.profiles[second];
+			struct tag_profile *copy;
+			char folder_path[MAXIMUM_PATH_LENGTH];
+
+			if (!one->meta.id[0] || strcmp(one->meta.id, other->meta.id))
+				continue;
+			copy = one->meta.moved && !other->meta.moved ? one : other;
+			snprintf(folder_path, sizeof(folder_path), "%s/%s", root, copy->folder);
+			port_tag_meta_split(&copy->meta, folder_path);
+		}
+	}
+}
+
 long port_tag_profiles_scan(void)
 {
 	char root[MAXIMUM_PATH_LENGTH];
@@ -822,6 +956,7 @@ long port_tag_profiles_scan(void)
 		}
 		if (!profile_read(&profile, root, name))
 			continue;
+		profile_meta_sync(&profile, root);
 		/* (by name, alphabetically) */
 		for (index = port_tag_profiles.profile_count;
 			index > 0 && names_compare(port_tag_profiles.profiles[index - 1].name, profile.name) > 0; index--)
@@ -830,6 +965,7 @@ long port_tag_profiles_scan(void)
 		port_tag_profiles.profile_count++;
 	}
 	posix_directory_close(directory);
+	profiles_meta_split(root);
 	return port_tag_profiles.profile_count;
 }
 
@@ -959,6 +1095,8 @@ long port_tag_profiles_duplicate(long profile, const char *name)
 	char to_folder[MAXIMUM_PATH_LENGTH];
 	char file[256];
 	struct tag_profile_tag *tags = NULL;
+	/* (the original's identity: what the copy says it is a copy of) */
+	struct port_tag_meta original;
 	void *directory;
 	long tag_count;
 	long index;
@@ -966,6 +1104,9 @@ long port_tag_profiles_duplicate(long profile, const char *name)
 
 	if (!found)
 		return -1;
+	original = found->meta;
+	original.tags = NULL;
+	original.tag_count = 0;
 	/* (the original's, kept while the scans below forget it) */
 	tag_count = found->tag_count;
 	if (tag_count)
@@ -1006,8 +1147,8 @@ long port_tag_profiles_duplicate(long profile, const char *name)
 
 		snprintf(from, sizeof(from), "%s/%s", from_folder, file);
 		snprintf(to, sizeof(to), "%s/%s", to_folder, file);
-		if (file[0] == '.' || !strcmp(file, "profile.toml") || !strcmp(file, SHARED_MULTIPLAYER_FILE) ||
-			!strcmp(file, SHARED_CAMPAIGN_FILE) ||
+		if (file[0] == '.' || !strcmp(file, "profile.toml") || !strcmp(file, PORT_TAG_META_FILE) ||
+			!strcmp(file, SHARED_MULTIPLAYER_FILE) || !strcmp(file, SHARED_CAMPAIGN_FILE) ||
 			posix_stat(from, &information) != 0 ||
 			(information.flags & _posix_file_is_directory))
 			continue;
@@ -1033,6 +1174,15 @@ long port_tag_profiles_duplicate(long profile, const char *name)
 		if (index >= 0)
 			port_tag_profiles_delete(index);
 		return -1;
+	}
+	/* (a copy of the original, everyone whose it was among its authors) */
+	if (original.id[0] && profile_get(index))
+	{
+		char root[MAXIMUM_PATH_LENGTH];
+		char copy_path[MAXIMUM_PATH_LENGTH];
+
+		snprintf(copy_path, sizeof(copy_path), "%s/%s", profiles_root(root, sizeof(root)), profile_get(index)->folder);
+		port_tag_meta_copied(&profile_get(index)->meta, copy_path, &original, port_tag_profiles.owner);
 	}
 	platform_log("tag injector: copied the profile %s to %s", folder, file);
 	return index;
@@ -1266,9 +1416,8 @@ int port_tag_profiles_tag_clear_edit(long profile, long tag, const char *key)
 	return edits_clear(profile, tag, key, 1);
 }
 
-unsigned long port_tag_profiles_tag_signature(long profile, long tag)
+static unsigned long tag_signature(const struct tag_profile_tag *found)
 {
-	struct tag_profile_tag *found = tag_get(profile, tag);
 	unsigned long value = 2166136261UL;
 	const unsigned char *byte;
 	size_t index;
@@ -1295,6 +1444,11 @@ unsigned long port_tag_profiles_tag_signature(long profile, long tag)
 			value = (value ^ *byte) * 16777619UL & 0xFFFFFFFFUL;
 	}
 	return value;
+}
+
+unsigned long port_tag_profiles_tag_signature(long profile, long tag)
+{
+	return tag_signature(tag_get(profile, tag));
 }
 
 long port_tag_profiles_tag_find(long profile, unsigned long group, const char *name)
@@ -1887,6 +2041,8 @@ static int archive_entry_file(struct archive_entry *entry, const struct tag_prof
 #define BUNDLE_SIGNATURE 0x4245434FUL
 #define BUNDLE_HEADER_FLAGS_OFFSET 8
 #define BUNDLE_MCC_OWN_CONTENT_FLAG (1UL << 2)
+/* (tag_bundle.h's _tag_bundle_mcc_bit: taken out of an MCC map) */
+#define BUNDLE_MCC_FLAG (1UL << 1)
 
 /* whether a profile's tag was taken out of an MCC map and holds MCC's own
 content (a map not of the Steam Workshop, or pixels or samples of MCC's
@@ -1907,6 +2063,24 @@ static int tag_mcc_own_content(long profile, long tag)
 			(archive_get_long(header + BUNDLE_HEADER_FLAGS_OFFSET) & BUNDLE_MCC_OWN_CONTENT_FLAG) != 0;
 	port_tag_profiles_bundle_close(handle);
 	return own;
+}
+
+int port_tag_profiles_tag_from_mcc(long profile, long tag)
+{
+	unsigned char header[BUNDLE_HEADER_FLAGS_OFFSET + 4];
+	unsigned long size = 0;
+	long handle;
+	int kind = -1;
+
+	if (port_tag_profiles_tag_is_stock(profile, tag) || (handle = port_tag_profiles_bundle_open(profile, tag, &size)) < 0)
+		return -1;
+	if (size >= sizeof(header) && port_tag_profiles_bundle_read_at(handle, 0, header, sizeof(header)) &&
+		archive_get_long(header) == BUNDLE_SIGNATURE)
+	{
+		kind = (archive_get_long(header + BUNDLE_HEADER_FLAGS_OFFSET) & BUNDLE_MCC_FLAG) != 0;
+	}
+	port_tag_profiles_bundle_close(handle);
+	return kind;
 }
 
 /* the tags of other groups the next share holds too (a multiplayer
@@ -2490,8 +2664,18 @@ long port_tag_profiles_shared_import(const char *id)
 	}
 	if (!file_write(path, folder, (unsigned long)strlen(folder)))
 		platform_log("tag injector: %s cannot be written: the share may be copied again", path);
+	/* (the host's, not this install's: of the share, and of no owner known) */
+	copy = port_tag_profiles_find(folder);
+	if (copy >= 0)
+	{
+		char root[MAXIMUM_PATH_LENGTH];
+		char copy_path[MAXIMUM_PATH_LENGTH];
+
+		snprintf(copy_path, sizeof(copy_path), "%s/%s", profiles_root(root, sizeof(root)), folder);
+		port_tag_meta_imported(&profile_get(copy)->meta, copy_path, id);
+	}
 	platform_log("tag injector: copied the shared profile %s into the profiles as %s", id, folder);
-	return port_tag_profiles_find(folder);
+	return copy;
 }
 
 long port_tag_profiles_shared_import_all(void)
@@ -2518,4 +2702,182 @@ long port_tag_profiles_shared_import_all(void)
 	if (directory)
 		posix_directory_close(directory);
 	return imported;
+}
+
+/* ---------- identity (port_tag_meta.h) */
+
+/* a profile's folder's path */
+static void profile_folder_path(const struct tag_profile *profile, char *path, size_t size)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+
+	snprintf(path, size, "%s/%s", profiles_root(root, sizeof(root)), profile->folder);
+}
+
+void port_tag_profiles_owner_set(const char *code)
+{
+	long index;
+
+	if (!code || !code[0] || !strcmp(port_tag_profiles.owner, code))
+		return;
+	text_copy(port_tag_profiles.owner, sizeof(port_tag_profiles.owner), code);
+	for (index = 0; index < port_tag_profiles.profile_count; index++)
+	{
+		struct tag_profile *profile = &port_tag_profiles.profiles[index];
+		char path[MAXIMUM_PATH_LENGTH];
+
+		profile_folder_path(profile, path, sizeof(path));
+		if (port_tag_meta_owner_fill(&profile->meta, path, code))
+			platform_log("tag injector: the profile %s is %s's", profile->folder, code);
+	}
+}
+
+static const struct port_tag_meta *profile_meta(long profile)
+{
+	const struct tag_profile *found = profile >= 0 && profile < port_tag_profiles.profile_count ?
+		&port_tag_profiles.profiles[profile] : NULL;
+
+	return found && found->meta.id[0] ? &found->meta : NULL;
+}
+
+const char *port_tag_profiles_id(long profile)
+{
+	return profile_meta(profile) ? profile_meta(profile)->id : "";
+}
+
+const char *port_tag_profiles_owner(long profile)
+{
+	return profile_meta(profile) ? profile_meta(profile)->owner : "";
+}
+
+long port_tag_profiles_revision(long profile)
+{
+	return profile_meta(profile) ? profile_meta(profile)->revision : 0;
+}
+
+const char *port_tag_profiles_origin(long profile)
+{
+	return profile_meta(profile) ? profile_meta(profile)->origin : "";
+}
+
+const char *port_tag_profiles_copied_from(long profile, long *revision)
+{
+	if (revision)
+		*revision = profile_meta(profile) ? profile_meta(profile)->copied_revision : 0;
+	return profile_meta(profile) ? profile_meta(profile)->copied_from : "";
+}
+
+int port_tag_profiles_author_count(long profile)
+{
+	return profile_meta(profile) ? profile_meta(profile)->author_count : 0;
+}
+
+const char *port_tag_profiles_author(long profile, int author)
+{
+	const struct port_tag_meta *meta = profile_meta(profile);
+
+	return meta && author >= 0 && author < meta->author_count ? meta->authors[author] : "";
+}
+
+/* the meta's record of a profile's tag (NULL for none) */
+static struct port_tag_meta_tag *profile_meta_tag(long profile, long tag)
+{
+	struct tag_profile *found = profile >= 0 && profile < port_tag_profiles.profile_count ?
+		&port_tag_profiles.profiles[profile] : NULL;
+	struct tag_profile_tag *entry = found && tag >= 0 && tag < found->tag_count ? &found->tags[tag] : NULL;
+
+	return entry ? port_tag_meta_tag_find(&found->meta, entry->group, entry->name, entry->map) : NULL;
+}
+
+int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+	crypto_blake2b_ctx context;
+	unsigned char hash[PORT_TAG_META_FINGERPRINT_DIGITS / 2];
+	unsigned long bundle_size = 0;
+	unsigned long offset;
+	long handle;
+	int index;
+
+	if (!digits || size <= PORT_TAG_META_FINGERPRINT_DIGITS || !record || !strcmp(record->source, "stock") ||
+		port_tag_profiles_tag_is_stock(profile, tag))
+	{
+		if (digits && size)
+			digits[0] = 0;
+		return 0;
+	}
+	if (!record->data[0])
+	{
+		/* (its bundle's bytes as it is read back, however it is kept) */
+		handle = port_tag_profiles_bundle_open(profile, tag, &bundle_size);
+		if (handle < 0)
+		{
+			digits[0] = 0;
+			return 0;
+		}
+		crypto_blake2b_init(&context, sizeof(hash));
+		for (offset = 0; offset < bundle_size;)
+		{
+			unsigned char chunk[0x4000];
+			unsigned long count = bundle_size - offset < sizeof(chunk) ? bundle_size - offset :
+				(unsigned long)sizeof(chunk);
+
+			if (!port_tag_profiles_bundle_read_at(handle, offset, chunk, count))
+			{
+				port_tag_profiles_bundle_close(handle);
+				digits[0] = 0;
+				return 0;
+			}
+			crypto_blake2b_update(&context, chunk, count);
+			offset += count;
+		}
+		port_tag_profiles_bundle_close(handle);
+		crypto_blake2b_final(&context, hash);
+		for (index = 0; index < (int)sizeof(hash); index++)
+			snprintf(record->data + 2 * index, 3, "%02x", hash[index]);
+		{
+			char path[MAXIMUM_PATH_LENGTH];
+
+			profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
+			port_tag_meta_write(&port_tag_profiles.profiles[profile].meta, path);
+		}
+	}
+	text_copy(digits, size, record->data);
+	return 1;
+}
+
+int port_tag_profiles_tag_source_set(long profile, long tag, const char *source, const char *map_file,
+	const char *map_version, const char *map_hash, const char *workshop, const char *match)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+	char path[MAXIMUM_PATH_LENGTH];
+
+	if (!record)
+		return 0;
+	text_copy(record->source, sizeof(record->source), source && source[0] ? source : "unknown");
+	text_copy(record->map_file, sizeof(record->map_file), map_file);
+	text_copy(record->map_version, sizeof(record->map_version), map_version);
+	text_copy(record->map_hash, sizeof(record->map_hash), map_hash);
+	text_copy(record->workshop, sizeof(record->workshop), workshop);
+	text_copy(record->match, sizeof(record->match), match);
+	profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
+	return port_tag_meta_write(&port_tag_profiles.profiles[profile].meta, path);
+}
+
+const char *port_tag_profiles_tag_source(long profile, long tag, const char **map_file, const char **map_version)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+
+	if (map_file)
+		*map_file = record ? record->map_file : "";
+	if (map_version)
+		*map_version = record ? record->map_version : "";
+	return record ? record->source : "";
+}
+
+const char *port_tag_profiles_tag_match(long profile, long tag)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+
+	return record ? record->match : "";
 }
