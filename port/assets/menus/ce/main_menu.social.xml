@@ -158,12 +158,12 @@
 		<child widget="main_menu/social/download_steam" x="64" y="290"/>
 		<child widget="common_button_cancel" x="510" y="415"/>
 	</widget>
-	<widget name="main_menu/social/download_keep" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" text="KEEP THE MAPS" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
+	<widget name="main_menu/social/download_keep" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
 		<on event="a" run="port rebuild keep"/>
 		<on event="start" run="port rebuild keep"/>
 		<on event="left_mouse" run="mouse emit accept event"/>
 	</widget>
-	<widget name="main_menu/social/download_delete" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" text="DELETE THE MAPS AFTER" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
+	<widget name="main_menu/social/download_delete" type="text" width="512" height="28" bitmap="bitmaps/option_bkds" font="ui\large_ui" color="#FF2896FF" text_x="13" text_y="4">
 		<on event="a" run="port rebuild delete"/>
 		<on event="start" run="port rebuild delete"/>
 		<on event="left_mouse" run="mouse emit accept event"/>

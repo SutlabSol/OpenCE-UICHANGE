@@ -85,6 +85,12 @@ char const *profile_pictures_server_hash(long profile, short index);
 /* (tag_rebuild.c) a downloaded profile's published pictures, as its
 instructions name them */
 void profile_pictures_server_set(char const *profile_id, char const *const *hashes, short count);
+/* (tag_rebuild.c) the player's own profile made again on this install: its
+published pictures its own again, chosen and sent already (downloaded) */
+void profile_pictures_adopt(long profile, char const *const *hashes, short count);
+/* (MAKE A COPY) the copy given the original's pictures (a downloaded one's:
+its owner's published), so it is not asked for new ones until its tags change */
+void profile_pictures_copy(char const *from_id, long profile);
 
 /* whether its PICTURES list is to ask for pictures (published, with tags
 to picture, and none chosen; or its tags added or taken out since its

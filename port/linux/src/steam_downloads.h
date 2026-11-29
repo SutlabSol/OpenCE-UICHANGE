@@ -117,6 +117,8 @@ int steam_downloads_signed_in(void);
 /* a Workshop item installed in mcc_maps removed (a Tag Injector profile
 made again from it, its maps not kept): 0 while another removal is waiting */
 int steam_downloads_remove_item(unsigned long long id);
+/* whether a removal is waiting or under way (its files not yet gone) */
+int steam_downloads_remove_busy(void);
 /* its progress, in KB: done, of all (0 not yet known), and a second (0 not
 yet measured) */
 void steam_downloads_install_progress(unsigned long progress[3]);

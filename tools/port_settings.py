@@ -2147,8 +2147,8 @@ def _skulls_question_screen(base: str, name: str, text: list, choices: list, bac
     for row, label, function in choices:
         lines += _widget(f"{base}/{row}",
                          [("type", "text"), ("width", 512), ("height", 28), ("bitmap", "bitmaps/option_bkds"),
-                          ("text", label), ("font", "ui\\large_ui"), ("color", "#FF2896FF"), ("text_x", 13),
-                          ("text_y", 4)],
+                          *([("text", label)] if label else []), ("font", "ui\\large_ui"), ("color", "#FF2896FF"),
+                          ("text_x", 13), ("text_y", 4)],
                          [f'<on event="a" run="{function}"/>', f'<on event="start" run="{function}"/>',
                           '<on event="left_mouse" run="mouse emit accept event"/>'])
     return lines
@@ -7201,8 +7201,10 @@ def _play() -> list:
 # and its rows (menu_functions.c's "port rebuild ask update" shows those that
 # apply): the maps downloaded kept, or deleted once its tags are out (each
 # then makes it), START (every map here), or a Steam sign-in first
-SOCIAL_DOWNLOAD_ROWS = [("download_keep", "KEEP THE MAPS", "port rebuild keep"),
-                        ("download_delete", "DELETE THE MAPS AFTER", "port rebuild delete"),
+# (KEEP and DELETE AFTER have no text of their own: the code's names their
+# sizes, "KEEP THE MAPS (5.9 GB)", and dims one there is no room for)
+SOCIAL_DOWNLOAD_ROWS = [("download_keep", None, "port rebuild keep"),
+                        ("download_delete", None, "port rebuild delete"),
                         ("download_start", "START", "port rebuild start"),
                         ("download_steam", "SIGN IN TO STEAM", "port rebuild steam")]
 

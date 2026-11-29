@@ -8010,8 +8010,6 @@ enum
 	_tags_top_profiles,
 	/* (DOWNLOADED PROFILES: TAG PROFILES' list of the downloaded ones) */
 	_tags_top_downloaded,
-	/* (PUBLISHED BY YOU: tag_publish.c, made again here by tag_rebuild.c) */
-	_tags_top_published,
 	_tags_top_campaign,
 	_tags_top_multiplayer,
 	_tags_top_maps,
@@ -9777,12 +9775,6 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 			snprintf(name, name_size, place == _tags_top_downloaded ? "DOWNLOADED PROFILES" : "TAG PROFILES");
 			snprintf(state, state_size, "%ld", count);
 		}
-		else if (place == _tags_top_published)
-		{
-			snprintf(name, name_size, "PUBLISHED BY YOU");
-			if (tag_publish_player_had(port_tag_profiles_owner_id()))
-				snprintf(state, state_size, "%d", tag_publish_player_count(FALSE));
-		}
 		else if (place == _tags_top_campaign)
 		{
 			snprintf(name, name_size, "CAMPAIGN PROFILES");
@@ -10375,12 +10367,6 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				"the randomizer or as a campaign profile says. A screen before the level chooses which, or none.\n \n"
 				"A, left or right turns it on or off.");
 		}
-		else if (place == _tags_top_published)
-		{
-			snprintf(title, title_size, "Published By You");
-			snprintf(text, text_size, "The profiles you published (PUBLISH, in a profile's list), as the community "
-				"server has them. One not on this machine is made again from its maps: A on it.");
-		}
 		else if (place == _tags_top_campaign)
 		{
 			snprintf(title, title_size, "Campaign Profiles");
@@ -10453,7 +10439,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 		snprintf(title, title_size, "%s", port_tag_profiles_name(profile));
 		if (port_tag_profiles_downloaded(profile))
 		{
-			char const *owner = port_tag_profiles_owner(profile);
+			char const *owner = tag_publish_name_of(port_tag_profiles_owner(profile));
 
 			if (!strcmp(port_tag_profiles_origin(profile), "imported"))
 				snprintf(then, sizeof(then), "OLD FORMAT: downloaded by a build before the downloaded profiles, of no "
@@ -10475,7 +10461,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				size_t length = strlen(authors);
 
 				snprintf(authors + length, sizeof(authors) - length, "%s%s", author ? ", " : "",
-					port_tag_profiles_author(profile, author));
+					tag_publish_name_of(port_tag_profiles_author(profile, author)));
 			}
 			snprintf(then, sizeof(then), "%s%s%s%sA lists its tags: there DUPLICATE copies it, DELETE, twice, deletes "
 				"it, and PUBLISH shares it", authors[0] ? "By " : "", authors, authors[0] ? ".\n" : "",
@@ -11315,19 +11301,6 @@ static boolean tags_choose(struct widget_instance *widget)
 		{
 			config_write("game.tag_injection", config_boolean("game.tag_injection") ? "false" : "true");
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
-		}
-		else if (place == _tags_top_published)
-		{
-			if (!port_tag_profiles_owner_id()[0])
-			{
-				tags_message("The community server has not said who you are yet (sign in, online).");
-				ui_play_audio_feedback_sound(SOUND_ERROR);
-				break;
-			}
-			tag_publish_player_want(port_tag_profiles_owner_id());
-			tag_publish_player_refresh();
-			ui_play_audio_feedback_sound(SOUND_FORWARD);
-			tags_list_open(list, _tags_list_published, 0);
 		}
 		else if (place == _tags_top_profiles || place == _tags_top_downloaded)
 		{
@@ -12539,8 +12512,10 @@ void tag_injector_profiles_poll(void)
 	{
 		long original = tags_screen.profile;
 		char original_name[TAG_PROFILE_NAME + 8];
+		char original_id[40];
 
 		snprintf(original_name, sizeof(original_name), "%s", port_tag_profiles_name(original));
+		snprintf(original_id, sizeof(original_id), "%s", port_tag_profiles_id(original));
 		profile = port_tag_profiles_duplicate(original, name);
 		if (profile == NONE)
 		{
@@ -12548,6 +12523,8 @@ void tag_injector_profiles_poll(void)
 				"copied (the log says why).");
 			return;
 		}
+		/* (its pictures the original's: not asked for new ones until its tags change) */
+		profile_pictures_copy(original_id, profile);
 		social_creator_add(_social_creator_tag_profiles, 1);
 		/* (the copy's lists shown, as the original's were: a downloaded one's
 		copy is the player's own, in TAG PROFILES) */
@@ -20782,14 +20759,49 @@ static void social_download_update(struct widget_instance *list)
 		if (row)
 			row->visible = rows[index].shown;
 	}
-	/* (the focus on a row shown) */
-	if (list->focused_child && !list->focused_child->visible)
+	/* (KEEP with every map's size, DELETE AFTER with the biggest's: each
+	pressed only with room for it on this device) */
+	if (ask == _tag_rebuild_ask_keep)
+	{
+		for (index = 0; index < 2; index++)
+		{
+			struct widget_instance *row = named(list, rows[index].row, 0);
+			unsigned long long bytes = 0;
+			boolean known = TRUE;
+			boolean fits = tag_rebuild_answer_size(index == 0, &bytes, &known, NULL);
+			char label[64];
+			char amount[24];
+
+			if (!row)
+				continue;
+			if (bytes >= 1024ULL * 1024ULL * 1024ULL)
+				snprintf(amount, sizeof(amount), "%.1f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+			else
+				snprintf(amount, sizeof(amount), "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+			if (!fits)
+				snprintf(label, sizeof(label), "%s: NOT ENOUGH SPACE", index == 0 ? "KEEP THE MAPS" : "DELETE THE MAPS AFTER");
+			else
+				snprintf(label, sizeof(label), "%s (%s%s)", index == 0 ? "KEEP THE MAPS" : "DELETE THE MAPS AFTER", amount,
+					known ? "" : "+");
+			{
+				short at;
+
+				for (at = 0; label[at] && at < (short)NUMBEROF(wide) - 1; at++)
+					wide[at] = (wchar_t)(unsigned char)label[at];
+				wide[at] = 0;
+			}
+			text_set(row, wide);
+			enabled_set(row, fits);
+		}
+	}
+	/* (the focus on a row shown, and pressable) */
+	if (list->focused_child && (!list->focused_child->visible || list->focused_child->disabled))
 	{
 		for (index = 0; index < (short)NUMBEROF(rows); index++)
 		{
 			struct widget_instance *row = named(list, rows[index].row, 0);
 
-			if (row && row->visible)
+			if (row && row->visible && !row->disabled)
 			{
 				list->focused_child = row;
 				break;

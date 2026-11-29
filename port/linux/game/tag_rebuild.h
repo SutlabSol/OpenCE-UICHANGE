@@ -126,6 +126,12 @@ enum
 };
 short tag_rebuild_question(char *text, short size);
 void tag_rebuild_keep_maps_set(boolean keep);
+/* what DOWNLOAD's answer needs downloaded at once (keep: every map, all
+here at the end; else the biggest, each deleted before the next comes),
+whether every size is known yet and the space free (may be NULL; all ones
+when not known): FALSE when it does not fit */
+boolean tag_rebuild_answer_size(boolean keep, unsigned long long *bytes, boolean *sizes_known,
+	unsigned long long *free_bytes);
 
 /* the checklist, while it is made (no input taken) and a while after:
 interface.c draws it over everything, as tag_pack.c's */

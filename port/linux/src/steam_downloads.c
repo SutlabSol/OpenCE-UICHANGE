@@ -288,6 +288,8 @@ static struct
 	int queue_count;
 	int cancel_download;
 	char want_remove[64];
+	/* (a removal under way: the files thread's) */
+	int removing;
 	int want_refresh;
 
 	/* what is shown */
@@ -2200,6 +2202,7 @@ static void *files_thread(void *unused)
 		}
 		snprintf(remove_folder, sizeof(remove_folder), "%s", steam.want_remove);
 		refresh = steam.want_refresh;
+		steam.removing = remove_folder[0] != 0;
 		steam.want_remove[0] = 0;
 		steam.want_refresh = 0;
 		if (what)
@@ -2252,6 +2255,7 @@ static void *files_thread(void *unused)
 			remove_package(remove_folder);
 		}
 		pthread_mutex_lock(&steam.state_lock);
+		steam.removing = 0;
 		steam.downloading = 0;
 		steam.downloading_id = 0;
 		pthread_mutex_unlock(&steam.state_lock);
@@ -4218,6 +4222,16 @@ int steam_downloads_remove_item(unsigned long long id)
 	}
 	pthread_mutex_unlock(&steam.state_lock);
 	return taken;
+}
+
+int steam_downloads_remove_busy(void)
+{
+	int busy;
+
+	pthread_mutex_lock(&steam.state_lock);
+	busy = steam.want_remove[0] || steam.removing;
+	pthread_mutex_unlock(&steam.state_lock);
+	return busy;
 }
 
 void steam_downloads_install_progress(unsigned long progress[3])

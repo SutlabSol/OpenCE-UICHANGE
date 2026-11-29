@@ -20,6 +20,7 @@ long port_tag_profiles_count(void);
 char const *port_tag_profiles_name(long profile);
 char const *port_tag_profiles_id(long profile);
 char const *port_tag_profiles_owner(long profile);
+char const *port_tag_profiles_owner_id(void);
 long port_tag_profiles_revision(long profile);
 char const *port_tag_profiles_origin(long profile);
 int port_tag_profiles_unreliable(long profile);
@@ -76,6 +77,17 @@ enum
 	_ask_downloaded,
 	/* (the server's revision of the player's own, which refused an older one) */
 	_ask_raise,
+	/* (players' names by public id: owners and authors shown) */
+	_ask_names,
+};
+
+/* the names of players known by public id (a profile's owner and authors
+are kept by it), asked of the server as they are shown */
+enum
+{
+	PUBLISH_NAMES = 128,
+	PUBLISH_NAMES_ASKED = 64,
+	PUBLISH_NAME_SIZE = 48,
 };
 
 /* (the most profiles waiting to be sent at once: PUBLISH, UPDATE CHANGES) */
@@ -141,6 +153,16 @@ static struct
 		short picture_count;
 	} entries[2][PLAYER_ENTRIES];
 	short entry_counts[2];
+	/* players' names by public id: each asked of the server once a run (a
+	failed ask tried again a while later) */
+	struct
+	{
+		char id[PLAYER_CODE_SIZE];
+		char name[PUBLISH_NAME_SIZE];
+		boolean asked;
+	} names[PUBLISH_NAMES];
+	short name_count;
+	unsigned long names_failed_at;
 	/* the newest revisions said already, so each is said once */
 	unsigned long said_hash;
 	char answer[COMMUNITY_NET_ANSWER_MAXIMUM];
@@ -300,6 +322,20 @@ static boolean publish_body(
 	return !json->failed;
 }
 
+/* (an ask of names failed) those not named asked again a while later */
+static void names_asked_again(
+	unsigned long now)
+{
+	short index;
+
+	for (index = 0; index < publish.name_count; index++)
+	{
+		if (!publish.names[index].name[0])
+			publish.names[index].asked = FALSE;
+	}
+	publish.names_failed_at = now | 1;
+}
+
 /* the next thing to tell the server, if any: a publish or withdraw, a
 boost, the downloaded profiles' revisions */
 static void publish_next(
@@ -404,6 +440,37 @@ static void publish_next(
 		publish.download_count--;
 		memmove(&publish.downloads[0], &publish.downloads[1], publish.download_count * sizeof(publish.downloads[0]));
 		return;
+	}
+	/* (the names of players shown by public id) */
+	if (!publish.names_failed_at || now - publish.names_failed_at >= PUBLISH_RETRY_MILLISECONDS)
+	{
+		short count = 0;
+		short index;
+
+		server_json_begin(&json);
+		server_json_object_begin(&json, NULL);
+		server_json_array_begin(&json, "ids");
+		for (index = 0; index < publish.name_count && count < PUBLISH_NAMES_ASKED; index++)
+		{
+			if (publish.names[index].asked)
+				continue;
+			server_json_string(&json, NULL, publish.names[index].id);
+			publish.names[index].asked = TRUE;
+			count++;
+		}
+		server_json_array_end(&json);
+		server_json_object_end(&json);
+		if (count)
+		{
+			publish.ticket = social_send("/tag-profiles/names", server_json_text(&json));
+			if (publish.ticket)
+				publish.asking = _ask_names;
+			else
+				names_asked_again(now);
+		}
+		server_json_free(&json);
+		if (count)
+			return;
 	}
 	/* (a player's profiles, for their creator profile) */
 	if (publish.player_wanted[0] && strcmp(publish.player_wanted, publish.player_had))
@@ -513,6 +580,27 @@ static void publish_answered(
 			publish.boosts[publish.boost_count++].on = publish.boost_on;
 		}
 		break;
+	case _ask_names:
+		data = answered ? answer_data(&document) : -1;
+		if (data >= 0)
+		{
+			int list = server_json_member(&document, data, "names");
+			short index;
+
+			for (index = 0; list >= 0 && index < publish.name_count; index++)
+			{
+				char name[PUBLISH_NAME_SIZE] = "";
+
+				if (server_json_get_string(&document, server_json_member(&document, list, publish.names[index].id), name,
+					sizeof(name)) && name[0])
+					snprintf(publish.names[index].name, sizeof(publish.names[index].name), "%s", name);
+			}
+		}
+		else if (result != _community_net_answered || status >= 500)
+			names_asked_again(system_milliseconds());
+		if (data >= -1 && answered)
+			server_json_document_free(&document);
+		break;
 	case _ask_downloaded:
 		if (!answered && result != _community_net_answered)
 		{
@@ -617,11 +705,18 @@ static void publish_answered(
 					server_json_get_string(&document, server_json_member(&document, entry, "name"),
 						publish.entries[kind][index].name, sizeof(publish.entries[kind][index].name));
 					/* (its owner by name, else by public id) */
-					if (!server_json_get_string(&document, server_json_member(&document, entry, "ownerName"),
-						publish.entries[kind][index].owner, sizeof(publish.entries[kind][index].owner)) ||
-						!publish.entries[kind][index].owner[0])
-						server_json_get_string(&document, server_json_member(&document, entry, "owner"),
-							publish.entries[kind][index].owner, sizeof(publish.entries[kind][index].owner));
+					{
+						char owner_id[PLAYER_CODE_SIZE] = "";
+						char owner_name[PUBLISH_NAME_SIZE] = "";
+
+						server_json_get_string(&document, server_json_member(&document, entry, "owner"), owner_id,
+							sizeof(owner_id));
+						server_json_get_string(&document, server_json_member(&document, entry, "ownerName"), owner_name,
+							sizeof(owner_name));
+						tag_publish_name_learn(owner_id, owner_name);
+						snprintf(publish.entries[kind][index].owner, sizeof(publish.entries[kind][index].owner), "%s",
+							owner_name[0] ? owner_name : owner_id);
+					}
 					server_json_get_number(&document, server_json_member(&document, entry, "revision"), &revision);
 					publish.entries[kind][index].revision = (long)revision;
 					revision = 0;
@@ -895,4 +990,88 @@ void tag_publish_downloaded(
 	snprintf(publish.downloads[publish.download_count].id, sizeof(publish.downloads[0].id), "%s", id);
 	snprintf(publish.downloads[publish.download_count].via, sizeof(publish.downloads[0].via), "%s", via);
 	publish.download_count++;
+}
+
+/* ---------- players' names by public id */
+
+static short name_find(
+	char const *id)
+{
+	short index;
+
+	for (index = 0; index < publish.name_count; index++)
+	{
+		if (!strcmp(publish.names[index].id, id))
+			return index;
+	}
+	return NONE;
+}
+
+/* (a public id: "p" and eleven digits or lowercase letters) */
+static boolean name_id_valid(
+	char const *id)
+{
+	short index;
+
+	if (!id || id[0] != 'p' || strlen(id) != 12)
+		return FALSE;
+	for (index = 1; index < 12; index++)
+	{
+		if (!(id[index] >= '0' && id[index] <= '9') && !(id[index] >= 'a' && id[index] <= 'z'))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+static short name_add(
+	char const *id)
+{
+	short index = name_find(id);
+
+	if (index != NONE)
+		return index;
+	/* (full: the oldest let go) */
+	if (publish.name_count == PUBLISH_NAMES)
+	{
+		publish.name_count--;
+		memmove(&publish.names[0], &publish.names[1], publish.name_count * sizeof(publish.names[0]));
+	}
+	index = publish.name_count++;
+	csmemset(&publish.names[index], 0, sizeof(publish.names[index]));
+	snprintf(publish.names[index].id, sizeof(publish.names[index].id), "%s", id);
+	return index;
+}
+
+void tag_publish_name_learn(
+	char const *id,
+	char const *name)
+{
+	short index;
+
+	if (!name_id_valid(id) || !name || !name[0])
+		return;
+	index = name_add(id);
+	snprintf(publish.names[index].name, sizeof(publish.names[index].name), "%s", name);
+	publish.names[index].asked = TRUE;
+}
+
+char const *tag_publish_name_of(
+	char const *id)
+{
+	static char own[PUBLISH_NAME_SIZE];
+	short index;
+
+	if (!id || !id[0])
+		return "";
+	/* (the player's own: their name as the chat shows it) */
+	if (port_tag_profiles_owner_id()[0] && !strcmp(id, port_tag_profiles_owner_id()))
+	{
+		social_account_name(own, sizeof(own));
+		if (own[0])
+			return own;
+	}
+	if (!name_id_valid(id))
+		return id;
+	index = name_add(id);
+	return publish.names[index].name[0] ? publish.names[index].name : id;
 }

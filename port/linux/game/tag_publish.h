@@ -68,5 +68,11 @@ void tag_publish_player_refresh(void);
 (once per account; its owner's own never): via "join" (a host's share of
 it) or "rebuild" (made again from its maps) */
 void tag_publish_downloaded(char const *id, char const *via);
+/* a player's name by their public id (a tag profile's owner and authors are
+kept by it): the name the server gave, the player's own, else the id itself
+while it is asked of the server (POST /tag-profiles/names) */
+char const *tag_publish_name_of(char const *id);
+/* a name the server gave with an id (a profile's owner, its authors) */
+void tag_publish_name_learn(char const *id, char const *name);
 
 #endif

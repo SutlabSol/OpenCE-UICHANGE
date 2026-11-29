@@ -1631,6 +1631,81 @@ void profile_pictures_server_set(
 	record_save();
 }
 
+/* pictures given to a profile as its own, chosen and of its tags as they
+are (each downloaded when not here); the server's already when uploaded */
+static void record_take(
+	long profile,
+	char hashes[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE],
+	short count,
+	boolean uploaded)
+{
+	char tags[TAGS_HASH_SIZE];
+	short index;
+
+	if (!count || !record_of(profile))
+		return;
+	tags_hash(profile, tags);
+	/* (in their order: the first added last, so first) */
+	for (index = count - 1; index >= 0; index--)
+	{
+		short at;
+
+		record_add(hashes[index], tags, FALSE);
+		for (at = 0; at < record.count; at++)
+		{
+			if (!strcmp(record.pictures[at].hash, hashes[index]))
+			{
+				text_copy(record.pictures[at].tags, TAGS_HASH_SIZE, tags);
+				record.pictures[at].chosen = record_chosen_count() < PROFILE_PICTURES_CHOSEN || record.pictures[at].chosen;
+			}
+		}
+		download_want(record.id, hashes[index]);
+	}
+	if (uploaded)
+	{
+		record.uploaded_count = 0;
+		for (index = 0; index < count && index < PROFILE_PICTURES_CHOSEN; index++)
+			text_copy(record.uploaded[record.uploaded_count++], PROFILE_PICTURE_HASH_SIZE, hashes[index]);
+	}
+	/* (asked already for this set of tags: it has its pictures) */
+	text_copy(record.asked, sizeof(record.asked), tags);
+	record_save();
+}
+
+void profile_pictures_adopt(
+	long profile,
+	char const *const *hashes,
+	short count)
+{
+	char taken[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE];
+	short kept = 0;
+	short index;
+
+	for (index = 0; index < count && kept < PROFILE_PICTURES_CHOSEN; index++)
+	{
+		if (hash_valid(hashes[index]))
+			text_copy(taken[kept++], PROFILE_PICTURE_HASH_SIZE, hashes[index]);
+	}
+	record_take(profile, taken, kept, TRUE);
+}
+
+void profile_pictures_copy(
+	char const *from_id,
+	long profile)
+{
+	char taken[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE];
+	short kept = 0;
+	short index;
+
+	if (!record_load(from_id) || !record.id[0])
+		return;
+	/* (the original's chosen; a downloaded one's, its owner's published) */
+	kept = record_chosen(taken);
+	for (index = 0; !kept && index < record.server_count; index++)
+		text_copy(taken[kept++], PROFILE_PICTURE_HASH_SIZE, record.server[index]);
+	record_take(profile, taken, kept, FALSE);
+}
+
 boolean profile_pictures_ask(
 	long profile,
 	char *text,
