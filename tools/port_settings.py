@@ -2326,8 +2326,9 @@ def _randomizer_tag_profiles_screen(base: str) -> list:
 # its loose maps), a folder its maps; a map's kinds of tags; a kind's tags,
 # each added to the profile or taken out by A. B (and BACK) goes back up a
 # list; the button bar has nothing in the first list, NEW PROFILE (a name
-# asked for) in TAG PROFILES, DUPLICATE PROFILE (a name asked for the copy)
-# and DELETE PROFILE (twice) in a profile's lists, and NEW PROFILE and VIEW
+# asked for) in TAG PROFILES, DUPLICATE (a name asked for the copy), DELETE
+# (twice), PUBLISH (its list) and FIRING RANGE (at the top right) in a
+# profile's lists, and NEW PROFILE and VIEW
 # <name> PROFILE (the profile MAPS adds to shown; B goes back) in MAPS' lists
 # (menu_functions.c's "port tags" functions)
 TAG_INJECTOR = f"{PE}/gameplay/tag_injector"
@@ -2410,16 +2411,31 @@ def _tag_injector_screen() -> list:
                      [("type", "column_list"), ("width", 640), ("height", 28),
                       ("flags", "pass_unhandled_to_focused_child left_right_tabs_items")],
                      [f'<child widget="{base}/button_new" x="20" y="1"/>',
-                      f'<child widget="{base}/button_profile" x="196" y="1"/>',
-                      f'<child widget="{base}/button_back" x="510" y="1"/>'])
-    # (their words, and whether they are there, the code's: NEW PROFILE or
-    # DUPLICATE PROFILE, DELETE PROFILE or VIEW <name> PROFILE)
+                      f'<child widget="{base}/button_profile" x="154" y="1"/>',
+                      f'<child widget="{base}/button_delete" x="154" y="1"/>',
+                      f'<child widget="{base}/button_publish" x="288" y="1"/>',
+                      f'<child widget="{base}/button_back" x="510" y="1"/>',
+                      # (FIRING RANGE at the top right, beside the title,
+                      # though the bar's: the focus goes to it with the others)
+                      f'<child widget="{base}/button_range" x="452" y="-374"/>'])
+    # (their words, and whether they are there, the code's: NEW PROFILE,
+    # DUPLICATE or MAKE A COPY; a multiplayer or campaign profile's DELETE
+    # PROFILE or MAPS' VIEW <name> PROFILE; a tag profile's DELETE, PUBLISH
+    # (UPDATE, BOOST) and FIRING RANGE)
     lines += _text_button(f"{base}/button_new", None, ['<on event="a" run="port tags new profile"/>',
-                                                       '<on event="start" run="port tags new profile"/>'],
-                          width=160)
+                                                       '<on event="start" run="port tags new profile"/>'])
     lines += _text_button(f"{base}/button_profile", None,
                           ['<on event="a" run="port tags profile button"/>',
                            '<on event="start" run="port tags profile button"/>'], width=250)
+    lines += _text_button(f"{base}/button_delete", None,
+                          ['<on event="a" run="port tags profile button"/>',
+                           '<on event="start" run="port tags profile button"/>'])
+    lines += _text_button(f"{base}/button_publish", None,
+                          ['<on event="a" run="port tags publish button"/>',
+                           '<on event="start" run="port tags publish button"/>'])
+    lines += _text_button(f"{base}/button_range", None,
+                          ['<on event="a" run="port tags firing range"/>',
+                           '<on event="start" run="port tags firing range"/>'], width=150)
     lines += _text_button(f"{base}/button_back", "BACK", ['<on event="a" run="port tags back"/>',
                                                          '<on event="start" run="port tags back"/>'])
     return lines

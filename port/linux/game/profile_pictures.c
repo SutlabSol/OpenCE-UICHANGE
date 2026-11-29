@@ -148,6 +148,7 @@ int port_tag_profiles_tag_enabled(long profile, long tag);
 int port_tag_profiles_downloaded(long profile);
 char const *port_tag_profiles_published(long profile, long *revision);
 boolean tag_publish_allowed(long profile);
+void tag_publish_player_refresh(void);
 
 /* ---------- structures */
 
@@ -178,7 +179,7 @@ enum
 	_session_shooting,
 	/* USE THESE / TAKE MORE */
 	_session_panel,
-	/* TAKE MORE: the player walks; action takes the view */
+	/* TAKE MORE: the player walks (unarmed); fire or action takes the view */
 	_session_more,
 	_session_more_capturing,
 	/* USE THESE: going back to the menus */
@@ -1055,6 +1056,8 @@ static void upload_next(
 		}
 		error(_error_silent, "profile pictures: %s's %d pictures are the server's", transfer.upload_id,
 			transfer.upload_chosen_count);
+		/* (a creator profile shown asked for again: its pictures with it) */
+		tag_publish_player_refresh();
 		transfer.upload_state = _upload_idle;
 		return;
 	}
@@ -1415,7 +1418,7 @@ static void session_more(
 {
 	session.state = _session_more;
 	session.held_action = TRUE;
-	session_say("TAKE MORE: walk the range and press action to take a picture of your view.");
+	session_say("TAKE MORE: walk the range and fire or press action to take a picture of your view.");
 }
 
 /* the panel's buttons pressed: A or Enter (USE THESE), X or M (TAKE MORE),
@@ -1893,6 +1896,8 @@ void profile_pictures_player_control(
 	struct unit_control_data *control)
 {
 	boolean action;
+	struct unit_datum *unit;
+	short slot;
 
 	if (!firing_range_active() || session.state == _session_none || session.state == _session_leaving ||
 		local_player_get_player_index(0) == NONE ||
@@ -1900,8 +1905,22 @@ void profile_pictures_player_control(
 	{
 		return;
 	}
-	action = TEST_FLAG(control->control_flags, _unit_control_action_bit) != 0;
-	/* (TAKE MORE: action takes the view, and is not the range's) */
+	/* (the player unarmed while pictures are taken: its weapons, the
+	range's starting ones, let go; nothing is picked up, players.c's
+	player_examine_nearby_item) */
+	unit = unit_get(unit_index);
+	for (slot = 0; slot < MAXIMUM_WEAPONS_PER_UNIT; slot++)
+	{
+		if (unit->unit.weapon_object_indices[slot] != NONE)
+		{
+			unit_delete_all_weapons(unit_index);
+			break;
+		}
+	}
+	csmemset(unit->unit.grenade_counts, 0, sizeof(unit->unit.grenade_counts));
+	/* (fire or action: either takes a picture) */
+	action = TEST_FLAG(control->control_flags, _unit_control_action_bit) != 0 || control->primary_trigger > 0.0f;
+	/* (TAKE MORE: action or fire takes the view, and is not the range's) */
 	if (session.state == _session_more)
 	{
 		if (action && !session.held_action)
@@ -1910,7 +1929,9 @@ void profile_pictures_player_control(
 			capture_begin();
 		}
 		session.held_action = action;
-		control->control_flags &= (word)~FLAG(_unit_control_action_bit);
+		control->control_flags &= (word)~(FLAG(_unit_control_action_bit) | FLAG(_unit_control_throw_grenade_bit));
+		control->primary_trigger = 0.0f;
+		control->grenade_index = NONE;
 		return;
 	}
 	/* (the shots, and the panel: the player stands) */

@@ -7998,6 +7998,8 @@ enum
 	_tags_list_rebuild,
 	/* a profile's PICTURES (profile_pictures.c) */
 	_tags_list_pictures,
+	/* a profile's PUBLISH (or UPDATE, or BOOST) button's list: tag_publish.c */
+	_tags_list_publish,
 	NUMBER_OF_TAGS_LISTS
 };
 
@@ -8016,14 +8018,21 @@ enum
 	NUMBER_OF_TAGS_TOP_ROWS
 };
 
-/* a profile's list's rows past its kinds of tags: FIRING RANGE, and
-PUBLISH (the player's own: tag_publish.c) or BOOST (a downloaded one's) */
+/* the rows of a profile's PUBLISH button's list (tag_publish.c), as it has
+them (tags_publish_rows): the player's own not published, its PICTURES,
+LISTING and PUBLISH; published, UPDATE CHANGES (when it changed since),
+PICTURES, LISTING and TAKE DOWN; a downloaded one's, BOOST, REBUILD FROM
+MAPS (tag_rebuild.c) and its owner's PICTURES */
 enum
 {
-	TAGS_FIRING_RANGE_ROW = NUMBER_OF_TAG_INJECTOR_CATEGORIES,
-	TAGS_PUBLISH_ROW,
-	/* (a downloaded profile's: REBUILD FROM MAPS, tag_rebuild.c) */
-	TAGS_REBUILD_ROW,
+	_tags_publish_update,
+	_tags_publish_pictures,
+	_tags_publish_listing,
+	_tags_publish_go,
+	_tags_publish_take_down,
+	_tags_publish_boost,
+	_tags_publish_rebuild,
+	NUMBER_OF_TAGS_PUBLISH_ROWS
 };
 
 /* the rows of a profile being made again from its maps */
@@ -8242,6 +8251,10 @@ static struct
 	/* TAG PROFILES lists the downloaded profiles (DOWNLOADED PROFILES), else
 	the player's own */
 	boolean downloaded;
+	/* (a profile's PUBLISH list) its LISTING before it is published, and
+	TAKE DOWN pressed once */
+	boolean publish_unlisted;
+	boolean take_down_asked;
 } tags_screen = { 0, NONE, NONE, NONE, FALSE, FALSE, "", NONE, NONE, { 0 }, { 0 }, _tags_naming_none, { 0 }, NONE, NONE,
 	NONE, "", 0, "", { { 0 } }, "", { FALSE }, NONE, 0, NONE, NONE, FALSE, 0, 0, NONE };
 
@@ -8259,10 +8272,77 @@ downloaded profile's: its owner's pictures */
 /* port_tag_profiles.c's: the visibility it is published with ("" for none) */
 char const *port_tag_profiles_published(long profile, long *revision);
 
-static short tags_pictures_row(void)
+/* the PUBLISH button's list's rows, of the profile shown: their count */
+static short tags_publish_rows(short rows[NUMBER_OF_TAGS_PUBLISH_ROWS])
 {
-	return !strcmp(port_tag_profiles_origin(tags_screen.profile), "downloaded") ? TAGS_REBUILD_ROW + 1 :
-		TAGS_PUBLISH_ROW + 1;
+	long profile = tags_screen.profile;
+	short count = 0;
+
+	if (profile == NONE)
+		return 0;
+	if (port_tag_profiles_downloaded(profile))
+	{
+		if (strcmp(port_tag_profiles_origin(profile), "downloaded"))
+			return 0;
+		rows[count++] = _tags_publish_boost;
+		rows[count++] = _tags_publish_rebuild;
+		rows[count++] = _tags_publish_pictures;
+		return count;
+	}
+	if (!tag_publish_allowed(profile))
+		return 0;
+	if (!tag_publish_published(profile))
+	{
+		rows[count++] = _tags_publish_pictures;
+		rows[count++] = _tags_publish_listing;
+		rows[count++] = _tags_publish_go;
+		return count;
+	}
+	if (tag_publish_changes(profile))
+		rows[count++] = _tags_publish_update;
+	rows[count++] = _tags_publish_pictures;
+	rows[count++] = _tags_publish_listing;
+	rows[count++] = _tags_publish_take_down;
+	return count;
+}
+
+static short tags_publish_row(short place)
+{
+	short rows[NUMBER_OF_TAGS_PUBLISH_ROWS];
+	short count = tags_publish_rows(rows);
+
+	return place >= 0 && place < count ? rows[place] : NONE;
+}
+
+/* a place of the PUBLISH button's list: its PICTURES' */
+static short tags_publish_place(short row)
+{
+	short rows[NUMBER_OF_TAGS_PUBLISH_ROWS];
+	short count = tags_publish_rows(rows);
+	short place;
+
+	for (place = 0; place < count; place++)
+	{
+		if (rows[place] == row)
+			return place;
+	}
+	return 0;
+}
+
+/* the PUBLISH button's words: PUBLISH, UPDATE (published, or a downloaded
+one's newer revision) or BOOST; NULL for none (an OLD FORMAT one) */
+static wchar_t const *tags_publish_button_text(void)
+{
+	long profile = tags_screen.profile;
+
+	if (profile == NONE)
+		return NULL;
+	if (port_tag_profiles_downloaded(profile))
+		return strcmp(port_tag_profiles_origin(profile), "downloaded") ? NULL :
+			port_tag_profiles_update_revision(profile) ? L"UPDATE" : L"BOOST";
+	if (!tag_publish_allowed(profile))
+		return NULL;
+	return tag_publish_published(profile) ? L"UPDATE" : L"PUBLISH";
 }
 
 static boolean tags_pictures_own(void)
@@ -8304,6 +8384,49 @@ static char const *tags_pictures_hash(short place)
 	if (!tags_pictures_own())
 		return profile_pictures_server_hash(tags_screen.profile, index);
 	return profile_pictures_get(tags_screen.profile, index, &hash, &chosen, &old) ? hash : NULL;
+}
+
+/* the profile shown's picture shown now (NULL: none): its chosen ones (a
+downloaded one's: its owner's published ones, downloaded as asked for), the
+next every few seconds */
+static char const *tags_profile_picture_now(void)
+{
+	char const *hashes[PROFILE_PICTURES_CHOSEN];
+	short count = 0;
+	short index;
+
+	if (tags_screen.profile == NONE)
+		return NULL;
+	if (!tags_pictures_own())
+	{
+		for (index = 0; index < profile_pictures_server_count(tags_screen.profile) && count < PROFILE_PICTURES_CHOSEN;
+			index++)
+		{
+			char const *hash = profile_pictures_server_hash(tags_screen.profile, index);
+
+			if (hash && hash[0])
+				hashes[count++] = hash;
+		}
+	}
+	else
+	{
+		for (index = 0; index < profile_pictures_count(tags_screen.profile) && count < PROFILE_PICTURES_CHOSEN; index++)
+		{
+			char const *hash = NULL;
+			boolean chosen = FALSE;
+			boolean old = FALSE;
+
+			if (profile_pictures_get(tags_screen.profile, index, &hash, &chosen, &old) && chosen && hash)
+				hashes[count++] = hash;
+		}
+	}
+	if (!count)
+		return NULL;
+	index = (short)((system_milliseconds() / 4000) % (unsigned long)count);
+	/* (a downloaded one's: fetched from the server when not here yet) */
+	if (!tags_pictures_own())
+		profile_pictures_bitmap(port_tag_profiles_id(tags_screen.profile), hashes[index]);
+	return hashes[index];
 }
 
 /* the profile shown, and the one the maps add to (game.tag_injection_profile) */
@@ -9445,9 +9568,14 @@ static short tags_count(void)
 	case _tags_list_profiles:
 		return (short)MIN(tags_listed_count(), 0x7FFF);
 	case _tags_list_profile_categories:
-		/* (and FIRING RANGE and PUBLISH or BOOST, after them; a downloaded
-		one's REBUILD FROM MAPS) */
-		return (short)(tags_pictures_row() + 1);
+		/* (its kinds of tags alone: FIRING RANGE and PUBLISH are buttons) */
+		return NUMBER_OF_TAG_INJECTOR_CATEGORIES;
+	case _tags_list_publish:
+	{
+		short rows[NUMBER_OF_TAGS_PUBLISH_ROWS];
+
+		return tags_publish_rows(rows);
+	}
 	case _tags_list_pictures:
 		return tags_pictures_rows();
 	case _tags_list_published:
@@ -9769,10 +9897,15 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 		}
 		break;
 	}
-	case _tags_list_profile_categories:
-		if (place == tags_pictures_row())
+	case _tags_list_publish:
+		switch (tags_publish_row(place))
 		{
-			snprintf(name, name_size, "PICTURES");
+		case _tags_publish_update:
+			snprintf(name, name_size, "UPDATE CHANGES");
+			snprintf(state, state_size, "REV %ld", port_tag_profiles_revision(tags_screen.profile));
+			break;
+		case _tags_publish_pictures:
+			snprintf(name, name_size, "%s", tags_pictures_own() ? "PREVIEW PICTURES" : "PICTURES");
 			if (tags_pictures_own())
 			{
 				short chosen = profile_pictures_chosen_count(tags_screen.profile);
@@ -9780,35 +9913,40 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 				snprintf(state, state_size, "%s", !chosen ? "NONE" : "");
 				if (chosen)
 					snprintf(state, state_size, "%d%s", chosen, profile_pictures_uploaded(tags_screen.profile) ||
-						!port_tag_profiles_published(tags_screen.profile, NULL)[0] ? "" : "  SENDING");
+						!tag_publish_published(tags_screen.profile) ? "" : "  SENDING");
 			}
 			else
 				snprintf(state, state_size, "%d", profile_pictures_server_count(tags_screen.profile));
 			break;
-		}
-		if (place == TAGS_FIRING_RANGE_ROW)
-		{
-			snprintf(name, name_size, "FIRING RANGE");
+		case _tags_publish_listing:
+			snprintf(name, name_size, "LISTING");
+			snprintf(state, state_size, "%s", (tag_publish_published(tags_screen.profile) ?
+				tag_publish_unlisted(tags_screen.profile) : tags_screen.publish_unlisted) ? "UNLISTED" : "PUBLIC");
 			break;
-		}
-		if (place == TAGS_REBUILD_ROW)
-		{
+		case _tags_publish_go:
+			snprintf(name, name_size, "PUBLISH");
+			break;
+		case _tags_publish_take_down:
+			snprintf(name, name_size, "TAKE DOWN");
+			if (tag_publish_sending(tags_screen.profile))
+				snprintf(state, state_size, "SENDING");
+			break;
+		case _tags_publish_boost:
+			snprintf(name, name_size, "BOOST");
+			tag_publish_boost_text(tags_screen.profile, state, (short)state_size);
+			break;
+		case _tags_publish_rebuild:
 			snprintf(name, name_size, "REBUILD FROM MAPS");
 			if (port_tag_profiles_update_revision(tags_screen.profile))
 				snprintf(state, state_size, "UPDATE TO REV %ld", port_tag_profiles_update_revision(tags_screen.profile));
 			break;
 		}
-		if (place == TAGS_PUBLISH_ROW)
-		{
-			boolean downloaded = port_tag_profiles_downloaded(tags_screen.profile) != 0;
-
-			snprintf(name, name_size, downloaded ? "BOOST" : "PUBLISH");
-			if (downloaded)
-				tag_publish_boost_text(tags_screen.profile, state, (short)state_size);
-			else
-				tag_publish_state_text(tags_screen.profile, state, (short)state_size);
-			break;
-		}
+		/* (published or being sent: said on its PUBLISH row, or UPDATE's) */
+		if ((tags_publish_row(place) == _tags_publish_go || tags_publish_row(place) == _tags_publish_update) &&
+			tag_publish_sending(tags_screen.profile))
+			snprintf(state, state_size, "SENDING");
+		break;
+	case _tags_list_profile_categories:
 		snprintf(name, name_size, "%s", tag_injector_category_name(place));
 		snprintf(state, state_size, "%ld", tags_profile_category_count(place));
 		break;
@@ -10262,7 +10400,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 			snprintf(title, title_size, "Downloaded Profiles");
 			snprintf(text, text_size, "The profiles of the network games played, each kept as its owner made it, "
 				"once: a newer one of the owner's takes its place. A lists them, to see a profile's tags and play it.\n "
-				"\nMAKE A COPY there makes one of your own to change, and DELETE PROFILE, twice, deletes it. OLD FORMAT "
+				"\nMAKE A COPY there makes one of your own to change, and DELETE, twice, deletes it. OLD FORMAT "
 				"ones came from builds before these: they say nothing of who made them, and their copies cannot be "
 				"published.");
 		}
@@ -10320,10 +10458,10 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 			if (!strcmp(port_tag_profiles_origin(profile), "imported"))
 				snprintf(then, sizeof(then), "OLD FORMAT: downloaded by a build before the downloaded profiles, of no "
 					"owner known; its copies are played and hosted, but never published.\n \nA lists its tags: "
-					"there MAKE A COPY copies it, and DELETE PROFILE, twice, deletes it");
+					"there MAKE A COPY copies it, and DELETE, twice, deletes it");
 			else
 				snprintf(then, sizeof(then), "By %s, revision %ld, kept as its owner made it.\n \nA lists its tags: "
-					"there MAKE A COPY copies it, and DELETE PROFILE, twice, deletes it", owner[0] ? owner : "its owner",
+					"there MAKE A COPY copies it, and DELETE, twice, deletes it", owner[0] ? owner : "its owner",
 					port_tag_profiles_revision(profile));
 		}
 		else
@@ -10339,8 +10477,8 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				snprintf(authors + length, sizeof(authors) - length, "%s%s", author ? ", " : "",
 					port_tag_profiles_author(profile, author));
 			}
-			snprintf(then, sizeof(then), "%s%s%s%sA lists its tags: there DUPLICATE PROFILE copies it, and DELETE "
-				"PROFILE, twice, deletes it", authors[0] ? "By " : "", authors, authors[0] ? ".\n" : "",
+			snprintf(then, sizeof(then), "%s%s%s%sA lists its tags: there DUPLICATE copies it, DELETE, twice, deletes "
+				"it, and PUBLISH shares it", authors[0] ? "By " : "", authors, authors[0] ? ".\n" : "",
 				port_tag_profiles_unreliable(profile) ? "A copy of an OLD FORMAT profile: played and hosted, but never "
 					"published.\n \n" : authors[0] ? " \n" : "");
 		}
@@ -10365,7 +10503,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 
 			snprintf(text, text_size, "Opens the firing range with this profile and takes the pictures it needs by "
 				"itself: %s. Then USE THESE comes back here, or TAKE MORE lets you walk the range and take your own "
-				"with action.\n \nUp to %d chosen pictures are published with it, so players see what they would "
+				"with fire or action.\n \nUp to %d chosen pictures are published with it, so players see what they would "
 				"download.", required == 2 ? "one of its weapons and one of its AI" : kinds[0] ? "one of its weapons" :
 				kinds[1] ? "one of its AI" : "it has no weapons or AI to lay out, so only your own", PROFILE_PICTURES_CHOSEN);
 			break;
@@ -10387,59 +10525,60 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 		}
 		break;
 	}
-	case _tags_list_profile_categories:
-	{
-		long count = tags_profile_category_count(place);
-
-		if (place == tags_pictures_row())
+	case _tags_list_publish:
+		snprintf(title, title_size, "%s", port_tag_profiles_name(tags_screen.profile));
+		switch (tags_publish_row(place))
 		{
-			snprintf(title, title_size, "PICTURES");
-			snprintf(text, text_size, "%s", tags_pictures_own() ?
-				"Pictures of this profile in the firing range, which players see on your creator profile before "
-				"they download it. Up to 4 are chosen and sent with it when it is published.\n \nA lists them." :
-				"The pictures its owner published of it.\n \nA lists them.");
+		case _tags_publish_update:
+		{
+			long sent = 0;
+
+			port_tag_profiles_published(tags_screen.profile, &sent);
+			snprintf(text, text_size, "Its tags or their settings changed since revision %ld, the one players "
+				"download now.\n \nA sends revision %ld: players who downloaded it are told of the update.", sent,
+				port_tag_profiles_revision(tags_screen.profile));
 			break;
 		}
-		if (place == TAGS_REBUILD_ROW)
-		{
-			snprintf(title, title_size, "REBUILD FROM MAPS");
+		case _tags_publish_pictures:
+			snprintf(text, text_size, "%s", tags_pictures_own() ?
+				"Pictures of this profile in the firing range, which players see on your creator profile before "
+				"they download it. Up to 4 are chosen; a change is sent at once once it is published.\n \nA lists "
+				"them." : "The pictures its owner published of it.\n \nA lists them.");
+			break;
+		case _tags_publish_listing:
+			snprintf(text, text_size, "PUBLIC: on your creator profile, for anyone to find and download.\n"
+				"UNLISTED: not listed: it is downloaded by its id, or from a host playing it.\n \nA, left or right "
+				"chooses%s.", tag_publish_published(tags_screen.profile) ? " (sent at once)" : "");
+			break;
+		case _tags_publish_go:
+			snprintf(text, text_size, "Publishes the instructions to make this profile again: each tag's map and "
+				"its version, and its settings and edits (never the tags themselves), with its chosen pictures.\n"
+				" \nLater changes are sent only when you choose UPDATE CHANGES.");
+			break;
+		case _tags_publish_take_down:
+			snprintf(text, text_size, "Takes it off the community server: it is no longer on your creator profile, "
+				"nor downloaded. Those who have it keep it.\n \nA, twice, takes it down.");
+			break;
+		case _tags_publish_boost:
+			snprintf(text, text_size, "On: this profile is on your creator profile, as one you recommend, its owner "
+				"named as its maker. It stays theirs: you take no credit for it.\n \nA, left or right turns it on or "
+				"off.");
+			break;
+		case _tags_publish_rebuild:
 			snprintf(text, text_size, "Makes this profile again from its owner's published instructions: each tag "
 				"taken out of its map (downloaded from the map archive when it is not here), checked against the "
 				"owner's, with their settings and edits. Its newest revision, so this is how it is updated outside "
 				"a network game.\n \nA shows its maps first.");
 			break;
-		}
-		if (place == TAGS_PUBLISH_ROW && port_tag_profiles_downloaded(tags_screen.profile))
-		{
-			snprintf(title, title_size, "BOOST");
-			snprintf(text, text_size, "%s", strcmp(port_tag_profiles_origin(tags_screen.profile), "downloaded") ?
-				"An OLD FORMAT profile says nothing of who made it: it cannot be boosted." :
-				"On: this profile is on your creator profile, as one you recommend, its owner named as its maker. "
-				"It stays theirs: you take no credit for it.\n \nA, left or right turns it on or off.");
+		default:
+			text[0] = 0;
 			break;
 		}
-		if (place == TAGS_PUBLISH_ROW)
-		{
-			snprintf(title, title_size, "PUBLISH");
-			snprintf(text, text_size, "%s", port_tag_profiles_unreliable(tags_screen.profile) ?
-				"A copy of an OLD FORMAT profile: its tags' maps are not known to be their owner's, so it is never "
-				"published. It plays, and is hosted in network games, as any other." :
-				"Publishes the instructions to make this profile again: each tag's map and its version, and its "
-				"settings and edits (never the tags themselves). PUBLIC shows it on your creator profile; UNLISTED "
-				"gives it to whoever has its id; PRIVATE keeps it yours. Each change is sent again; OFF withdraws "
-				"it.\n \nA, left or right chooses.");
-			break;
-		}
-		if (place == TAGS_FIRING_RANGE_ROW)
-		{
-			snprintf(title, title_size, "FIRING RANGE");
-			snprintf(text, text_size, "Try out all the weapon and enemy tags from your profile.\n \n"
-				"When holding a weapon, you're able to edit its values (like HUD element positions, name, "
-				"category, damage, etc) from the overlay menu.\n \n"
-				"You'll be able to see all enemies and their animations, as well as spawn them into a small arena "
-				"to fight them and make sure everything works properly.");
-			break;
-		}
+		break;
+	case _tags_list_profile_categories:
+	{
+		long count = tags_profile_category_count(place);
+
 		snprintf(title, title_size, "%s", profile);
 		snprintf(text, text_size, "%ld %s.\n \n%s", count, tag_injector_category_name(place),
 			count ? "A lists them, to turn them on or off and change their settings." :
@@ -11000,8 +11139,10 @@ static boolean tags_screen_reset(boolean opening)
 			tags_screen.downloaded = FALSE;
 			tags_screen.chosen[_tags_list_profiles] = tags_listed_place(profile);
 			tags_screen.first[_tags_list_profiles] = (short)MAX(0, tags_screen.chosen[_tags_list_profiles] - (TAG_ROWS - 1));
-			tags_screen.chosen[_tags_list_profile_categories] = tags_pictures_row();
-			tags_screen.first[_tags_list_profile_categories] = (short)MAX(0, tags_pictures_row() - (TAG_ROWS - 1));
+			tags_screen.chosen[_tags_list_profile_categories] = 0;
+			tags_screen.first[_tags_list_profile_categories] = 0;
+			tags_screen.chosen[_tags_list_publish] = tags_publish_place(_tags_publish_pictures);
+			tags_screen.first[_tags_list_publish] = 0;
 			tags_screen.list = _tags_list_pictures;
 			tags_message("Choose up to 4 with A: they are sent with the profile when it is published.");
 		}
@@ -11315,16 +11456,67 @@ static boolean tags_choose(struct widget_instance *widget)
 		tags_screen.shown[0] = 0;
 		break;
 	}
-	case _tags_list_profile_categories:
-		if (place == tags_pictures_row())
+	case _tags_list_publish:
+	{
+		short row = tags_publish_row(place);
+		long profile = tags_screen.profile;
+		boolean asked = tags_screen.take_down_asked;
+
+		tags_screen.take_down_asked = FALSE;
+		switch (row)
 		{
+		case _tags_publish_pictures:
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
 			tags_list_open(list, _tags_list_pictures, 0);
 			break;
-		}
-		if (place == TAGS_REBUILD_ROW)
-		{
-			if (!tag_rebuild_start(port_tag_profiles_id(tags_screen.profile), tags_screen.profile))
+		case _tags_publish_listing:
+			if (tag_publish_published(profile))
+				ui_play_audio_feedback_sound(tag_publish_send(profile, !tag_publish_unlisted(profile)) ? SOUND_CURSOR :
+					SOUND_ERROR);
+			else
+			{
+				tags_screen.publish_unlisted = !tags_screen.publish_unlisted;
+				ui_play_audio_feedback_sound(SOUND_CURSOR);
+			}
+			break;
+		case _tags_publish_go:
+		case _tags_publish_update:
+			if (!tag_publish_send(profile, row == _tags_publish_go ? tags_screen.publish_unlisted :
+				tag_publish_unlisted(profile)))
+			{
+				tags_message("It cannot be sent now (signed out, or too many waiting).");
+				ui_play_audio_feedback_sound(SOUND_ERROR);
+				break;
+			}
+			tags_message(row == _tags_publish_go ? "Publishing it: your creator profile lists it once it is sent." :
+				"Sending its changes: those who downloaded it are told of the update.");
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			tags_list_open(list, _tags_list_publish, 0);
+			/* (no pictures yet, or its tags changed since: they are asked for) */
+			tags_pictures_ask(list);
+			break;
+		case _tags_publish_take_down:
+			if (!asked)
+			{
+				tags_screen.take_down_asked = TRUE;
+				tags_message("TAKE DOWN again takes it off the community server. Those who have it keep it.");
+				ui_play_audio_feedback_sound(SOUND_CURSOR);
+				break;
+			}
+			if (!tag_publish_withdraw(profile))
+			{
+				ui_play_audio_feedback_sound(SOUND_ERROR);
+				break;
+			}
+			tags_message("Taken down: it is no longer published.");
+			ui_play_audio_feedback_sound(SOUND_BACK);
+			tags_list_open(list, _tags_list_publish, 0);
+			break;
+		case _tags_publish_boost:
+			ui_play_audio_feedback_sound(tag_publish_boost_toggle(profile) ? SOUND_CURSOR : SOUND_ERROR);
+			break;
+		case _tags_publish_rebuild:
+			if (!tag_rebuild_start(port_tag_profiles_id(profile), profile))
 			{
 				tags_message("It cannot be made now (offline, or another is being made).");
 				ui_play_audio_feedback_sound(SOUND_ERROR);
@@ -11333,27 +11525,14 @@ static boolean tags_choose(struct widget_instance *widget)
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
 			tags_list_open(list, _tags_list_rebuild, 0);
 			break;
-		}
-		if (place == TAGS_PUBLISH_ROW)
-		{
-			boolean done = port_tag_profiles_downloaded(tags_screen.profile) ?
-				tag_publish_boost_toggle(tags_screen.profile) : tag_publish_step(tags_screen.profile, 1);
-
-			ui_play_audio_feedback_sound(done ? SOUND_CURSOR : SOUND_ERROR);
-			tags_screen.shown[0] = 0;
-			tags_pictures_ask(list);
+		default:
+			ui_play_audio_feedback_sound(SOUND_ERROR);
 			break;
 		}
-		/* (the range, played alone from the main menu: firing_range.c) */
-		if (place == TAGS_FIRING_RANGE_ROW)
-		{
-			if (!tags_range_start(widget, FALSE))
-			{
-				ui_play_audio_feedback_sound(SOUND_ERROR);
-				break;
-			}
-			return FALSE;
-		}
+		tags_screen.shown[0] = 0;
+		break;
+	}
+	case _tags_list_profile_categories:
 		if (!tags_profile_category_count(place))
 		{
 			ui_play_audio_feedback_sound(SOUND_ERROR);
@@ -11785,13 +11964,21 @@ static boolean tags_step(struct widget_instance *widget, short step)
 		if (place == _tags_rebuild_keep)
 			tag_rebuild_keep_maps_toggle();
 		return TRUE;
-	case _tags_list_profile_categories:
-		if (place != TAGS_PUBLISH_ROW || place == tags_pictures_row())
-			return TRUE;
-		ui_play_audio_feedback_sound((port_tag_profiles_downloaded(tags_screen.profile) ?
-			tag_publish_boost_toggle(tags_screen.profile) : tag_publish_step(tags_screen.profile, step)) ?
-			SOUND_CURSOR : SOUND_ERROR);
-		tags_pictures_ask(tags_list_of(widget));
+	case _tags_list_publish:
+		(void)step;
+		if (tags_publish_row(place) == _tags_publish_boost)
+			ui_play_audio_feedback_sound(tag_publish_boost_toggle(tags_screen.profile) ? SOUND_CURSOR : SOUND_ERROR);
+		else if (tags_publish_row(place) == _tags_publish_listing)
+		{
+			if (tag_publish_published(tags_screen.profile))
+				ui_play_audio_feedback_sound(tag_publish_send(tags_screen.profile,
+					!tag_publish_unlisted(tags_screen.profile)) ? SOUND_CURSOR : SOUND_ERROR);
+			else
+			{
+				tags_screen.publish_unlisted = !tags_screen.publish_unlisted;
+				ui_play_audio_feedback_sound(SOUND_CURSOR);
+			}
+		}
 		return TRUE;
 	case _tags_list_mp_profile:
 	{
@@ -11869,7 +12056,11 @@ static boolean tags_back(struct widget_instance *widget, boolean *widget_deleted
 		tags_screen.viewed_from = NONE;
 		break;
 	case _tags_list_profile: up = _tags_list_profile_categories; break;
-	case _tags_list_pictures: up = _tags_list_profile_categories; break;
+	case _tags_list_pictures: up = _tags_list_publish; break;
+	case _tags_list_publish:
+		tags_screen.take_down_asked = FALSE;
+		up = _tags_list_profile_categories;
+		break;
 	case _tags_list_tag: up = _tags_list_profile; break;
 	case _tags_list_snap_points: up = _tags_list_tag; break;
 	case _tags_list_kinds: up = _tags_list_top; break;
@@ -11956,6 +12147,8 @@ static short tags_buttons(void)
 	case _tags_list_profile_categories:
 	case _tags_list_profile:
 	case _tags_list_snap_points:
+	case _tags_list_publish:
+	case _tags_list_pictures:
 	case _tags_list_tag:
 		return _tags_buttons_profile;
 	case _tags_list_mp_profiles:
@@ -12121,7 +12314,7 @@ static boolean tags_profile_button(struct widget_instance *widget)
 	if (tags_screen.deleting != profile)
 	{
 		tags_screen.deleting = profile;
-		snprintf(text, sizeof(text), "DELETE PROFILE again deletes %s and its %ld tags. This cannot be undone.",
+		snprintf(text, sizeof(text), "DELETE again deletes %s and its %ld tags. This cannot be undone.",
 			port_tag_profiles_name(profile), port_tag_profiles_tag_count(profile));
 		tags_message(text);
 		ui_play_audio_feedback_sound(SOUND_CURSOR);
@@ -12145,6 +12338,37 @@ static boolean tags_profile_button(struct widget_instance *widget)
 	return TRUE;
 }
 
+/* "port tags publish button": a profile's PUBLISH (or UPDATE, or BOOST):
+its list (tags_publish_rows) */
+static boolean tags_publish_button(struct widget_instance *widget)
+{
+	short rows[NUMBER_OF_TAGS_PUBLISH_ROWS];
+
+	if (tags_buttons() != _tags_buttons_profile || tags_publish_rows(rows) == 0)
+	{
+		ui_play_audio_feedback_sound(SOUND_ERROR);
+		return TRUE;
+	}
+	tags_screen.take_down_asked = FALSE;
+	tags_screen.message[0] = 0;
+	ui_play_audio_feedback_sound(SOUND_FORWARD);
+	tags_list_open(tags_list_of(widget), _tags_list_publish, 0);
+	return TRUE;
+}
+
+/* "port tags firing range": FIRING RANGE, at the top right of a profile's
+lists: the range, played alone from the main menu with the profile shown
+(firing_range.c) */
+static boolean tags_firing_range_button(struct widget_instance *widget)
+{
+	if (tags_buttons() != _tags_buttons_profile || tags_screen.profile == NONE || !tags_range_start(widget, FALSE))
+	{
+		ui_play_audio_feedback_sound(SOUND_ERROR);
+		return TRUE;
+	}
+	return FALSE;
+}
+
 /* a button of the button bar shown with its words, or hidden (passed over by
 the focus too) */
 static void tags_button_show(struct widget_instance *button, wchar_t const *text)
@@ -12164,7 +12388,13 @@ static void tags_buttons_update(struct widget_instance *list)
 	struct widget_instance *screen = screen_of(list);
 	struct widget_instance *new_button;
 	struct widget_instance *profile_button;
+	struct widget_instance *delete_button;
+	struct widget_instance *publish_button;
+	struct widget_instance *range_button;
 	short buttons = tags_buttons();
+	/* (in its PUBLISH button's lists, and PICTURES: BACK alone) */
+	boolean publishing = tags_screen.list == _tags_list_publish || tags_screen.list == _tags_list_pictures;
+	wchar_t const *publish = buttons == _tags_buttons_profile && !publishing ? tags_publish_button_text() : NULL;
 	char view[ROW_TEXT_LENGTH];
 	char shown[sizeof(tags_screen.buttons_shown)];
 	wchar_t wide[ROW_TEXT_LENGTH];
@@ -12178,24 +12408,34 @@ static void tags_buttons_update(struct widget_instance *list)
 		upper_copy(name, sizeof(name), port_tag_profiles_name(tags_screen.profile));
 		snprintf(view, sizeof(view), "VIEW %.14s%s PROFILE", name, strlen(name) > 14 ? "..." : "");
 	}
-	snprintf(shown, sizeof(shown), "%d %d %d %s", buttons, tags_screen.downloaded,
-		tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile), view);
+	snprintf(shown, sizeof(shown), "%d %d %d %c %d %s", buttons, tags_screen.downloaded,
+		tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile),
+		publish ? (char)publish[0] : '-', publishing, view);
 	if (!strcmp(shown, tags_screen.buttons_shown))
 		return;
 	new_button = named(screen, "button_new", 0);
 	profile_button = named(screen, "button_profile", 0);
+	delete_button = named(screen, "button_delete", 0);
+	publish_button = named(screen, "button_publish", 0);
+	range_button = named(screen, "button_range", 0);
 	/* (not yet made, as the list is: done once they are) */
-	if (!new_button || !profile_button)
+	if (!new_button || !profile_button || !delete_button || !publish_button || !range_button)
 		return;
 	snprintf(tags_screen.buttons_shown, sizeof(tags_screen.buttons_shown), "%s", shown);
-	tags_button_show(new_button, buttons == _tags_buttons_none || buttons == _tags_buttons_mp_profile ||
+	tags_button_show(new_button, publishing || buttons == _tags_buttons_none || buttons == _tags_buttons_mp_profile ||
 		buttons == _tags_buttons_campaign_profile ||
 		(buttons == _tags_buttons_profiles && tags_screen.downloaded) ? NULL :
 		buttons == _tags_buttons_profile ? (tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile) ?
-			L"MAKE A COPY" : L"DUPLICATE PROFILE") : L"NEW PROFILE");
+			L"MAKE A COPY" : L"DUPLICATE") : L"NEW PROFILE");
 	mods_wide_text(view, wide, ROW_TEXT_LENGTH);
-	tags_button_show(profile_button, buttons == _tags_buttons_profile || buttons == _tags_buttons_mp_profile ||
+	tags_button_show(profile_button, buttons == _tags_buttons_mp_profile ||
 		buttons == _tags_buttons_campaign_profile ? L"DELETE PROFILE" : view[0] ? wide : NULL);
+	/* (a tag profile's lists: DELETE, PUBLISH (or UPDATE, or BOOST), and
+	FIRING RANGE at the top right) */
+	tags_button_show(delete_button, buttons == _tags_buttons_profile && !publishing ? L"DELETE" : NULL);
+	tags_button_show(publish_button, publish);
+	tags_button_show(range_button, buttons == _tags_buttons_profile && tags_screen.profile != NONE ? L"FIRING RANGE" :
+		NULL);
 }
 
 /* the name typed, once the keyboard has closed: a profile made, and shown,
@@ -12563,7 +12803,19 @@ static void tags_update(struct widget_instance *list)
 	/* (a profile's PICTURES: the picture chosen there, over the preview;
 	profile_pictures.c) */
 	pictured = count && tags_screen.list == _tags_list_pictures;
-	profile_pictures_menu_show(pictured ? tags_pictures_hash(*chosen) : NULL);
+	if (pictured)
+		profile_pictures_menu_show(tags_pictures_hash(*chosen));
+	/* (a profile's lists of kinds and PUBLISH: its pictures in turn, its
+	chosen ones, or a downloaded one's owner's) */
+	else if (tags_screen.list == _tags_list_profile_categories || tags_screen.list == _tags_list_publish)
+	{
+		char const *hash = tags_profile_picture_now();
+
+		pictured = hash != NULL;
+		profile_pictures_menu_show(hash);
+	}
+	else
+		profile_pictures_menu_show(NULL);
 	if (pictured)
 		tag_preview_none();
 	else if (previewed && tags_screen.list == _tags_list_tags)
@@ -28308,6 +28560,14 @@ boolean pc_menu_event_function_invoke(
 		else if (!strcmp(name, "port tags profile button"))
 		{
 			return tags_profile_button(widget);
+		}
+		else if (!strcmp(name, "port tags publish button"))
+		{
+			return tags_publish_button(widget);
+		}
+		else if (!strcmp(name, "port tags firing range"))
+		{
+			return tags_firing_range_button(widget);
 		}
 		else if (!strcmp(name, "port theater record"))
 		{

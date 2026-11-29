@@ -9,8 +9,9 @@ it before they download it, besides its maps and its tags' count.
   one of its weapons' benches if it has weapons and one of its AI's lines if
   it has AI, from above at an angle, nothing drawn over them. Then a panel
   asks USE THESE (the game goes back to the Tag Injector, at the profile's
-  PICTURES) or TAKE MORE (the player walks the range, action takes the view
-  as a picture, and the panel asks again).
+  PICTURES) or TAKE MORE (the player walks the range unarmed, picking
+  nothing up; fire or action takes the view as a picture, and the panel
+  asks again).
 - Each picture a PNG file of PROFILE_PICTURE_WIDTH by PROFILE_PICTURE_HEIGHT
   (the frame's middle, 16 by 9) in the data folder's tag_pictures, named by
   its hash (32 hex digits: the first 16 bytes of its BLAKE2b-512, as the

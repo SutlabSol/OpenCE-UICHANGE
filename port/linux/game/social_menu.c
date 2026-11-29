@@ -385,13 +385,21 @@ enum
 	SOCIAL_CARD_SLOT_BOOSTED = 200,
 	SOCIAL_CARD_SLOT_DOWNLOAD = 300,
 	SOCIAL_CARD_SLOT_BACK,
-	/* (its PICTURES, in place of its maps and tags: profile_pictures.c) */
+	/* (its pictures' carousel: the next and the last one shown,
+	profile_pictures.c) */
 	SOCIAL_CARD_SLOT_PICTURES,
+	SOCIAL_CARD_SLOT_PICTURE_LAST,
+	/* (SHOW PREVIEW / HIDE PREVIEW: its pictures in place of its second
+	list of maps) */
+	SOCIAL_CARD_SLOT_PREVIEW,
+	/* (its maps' lists scrolled: up and down, Custom Edition's then MCC's;
+	even, a list's pair told apart by its last bit) */
+	SOCIAL_CARD_SLOT_SCROLL = 310,
 
 	/* (the most drawn at once) */
 	SOCIAL_CARD_SLOTS = 48,
 	/* (a details' maps kept of each kind) */
-	SOCIAL_CARD_DETAILS_MAPS = 8,
+	SOCIAL_CARD_DETAILS_MAPS = 64,
 };
 
 /* a button drawn on the card: where, in the card's units (for the d-pad's
@@ -430,14 +438,21 @@ struct social_card_details
 	char owner[SOCIAL_MENU_NAME_SIZE];
 	long revision;
 	long downloads;
-	/* (its published pictures, and whether they are shown in place of its
-	maps and tags) */
+	/* (its published pictures, a carousel: the one shown, since when) */
 	char pictures[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE];
 	short picture_count;
-	boolean pictures_shown;
+	short picture_shown;
+	unsigned long picture_since;
+	/* (two lists of maps: its pictures shown in place of the second) */
+	boolean preview;
 	short map_counts[NUMBER_OF_TAG_REBUILD_MAP_KINDS];
 	char maps[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS][48];
 	short wheres[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS];
+	/* (each map's tags, and each list's first row shown) */
+	short map_tags[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS];
+	short scroll[NUMBER_OF_TAG_REBUILD_MAP_KINDS];
+	/* (how many rows a list shows, as last drawn) */
+	short scroll_room[NUMBER_OF_TAG_REBUILD_MAP_KINDS];
 	short tag_count;
 	/* (each category's tags; the last, those of none) */
 	short categories[NUMBER_OF_TAG_INJECTOR_CATEGORIES + 1];
@@ -2794,8 +2809,12 @@ enum
 	/* (a listed tag profile's DETAILS, and a profile's details' buttons) */
 	SOCIAL_CARD_DETAILS_WIDTH = 84,
 	SOCIAL_CARD_ACTION_WIDTH = 220,
-	/* (a profile's details' map rows of each kind) */
-	SOCIAL_CARD_DETAILS_MAP_LINES = 5,
+	/* (a profile's details' lists' UP and DOWN, its pictures' < and >) */
+	SOCIAL_CARD_SCROLL_WIDTH = 44,
+	/* (a profile's details' pictures: each shown this long) */
+	SOCIAL_CARD_PICTURE_MILLISECONDS = 5000,
+	/* (the creator profile's totals' rows: as many as its columns have) */
+	SOCIAL_CARD_CREATOR_ROWS = 4,
 };
 
 /* the card is drawn on the Social screen (its button shown, and the
@@ -3019,7 +3038,8 @@ static real card_creator_layout(
 	real right,
 	real third,
 	real row,
-	real y)
+	real y,
+	real spare)
 {
 	struct social_menu_player const *player = &social_menu.player;
 	real const second = left + third + SOCIAL_CARD_HALF_GAP;
@@ -3071,24 +3091,27 @@ static real card_creator_layout(
 	card_column(panel, draw, last, right, y, row, "TOTAL", rows, 3);
 	if (draw)
 	{
-		real const bottom = y + row * (SOCIAL_CARD_TOTALS_ROWS + 1);
+		real const bottom = y + row * (SOCIAL_CARD_CREATOR_ROWS + 1);
 		real const gap = SOCIAL_CARD_HALF_GAP / 2.0f;
 
 		campaign_score_panel_quad(panel, second - gap, y, second - gap + 1.0f, bottom, CAMPAIGN_SCORE_CARD_RULE);
 		campaign_score_panel_quad(panel, last - gap, y, last - gap + 1.0f, bottom, CAMPAIGN_SCORE_CARD_RULE);
 	}
-	y += row * (SOCIAL_CARD_TOTALS_ROWS + 1) + 2.0f;
+	y += row * (SOCIAL_CARD_CREATOR_ROWS + 1) + 2.0f;
 	y += SOCIAL_CARD_GAP - 4.0f;
 	if (draw)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
 
 	/* the tag profiles they published and boosted (tag_publish.c), where the
-	medals are on the service record (as tall): each its name and revision,
-	how many downloaded it (or its owner, boosted), and its DETAILS */
+	medals are on the service record (as tall: and the room of the totals'
+	rows not needed here, and of the rank's bar, spare): each its name and
+	revision, how many downloaded it (or its owner, boosted), and its
+	DETAILS */
 	{
 		short per_row = (short)MAX((right - left) / SOCIAL_CARD_MEDAL_SPACE, 1);
-		real const area = ((NUMBER_OF_CAMPAIGN_MEDALS + per_row - 1) / per_row) * (SOCIAL_CARD_MEDAL_SIZE + 4.0f);
+		real const area = ((NUMBER_OF_CAMPAIGN_MEDALS + per_row - 1) / per_row) * (SOCIAL_CARD_MEDAL_SIZE + 4.0f) +
+			row * (SOCIAL_CARD_TOTALS_ROWS - SOCIAL_CARD_CREATOR_ROWS) + spare;
 		real const middle = (left + right) / 2.0f;
 		real const line = panel->line_height;
 		real const pitch = row + 4.0f;
@@ -3394,6 +3417,7 @@ static void card_details_update(
 
 			if (tag_rebuild_map(kind, index, &map, &details->wheres[kind][index]))
 				snprintf(details->maps[kind][index], sizeof(details->maps[kind][index]), "%s", map);
+			details->map_tags[kind][index] = tag_rebuild_map_tags(kind, index);
 		}
 	}
 	csmemset(details->where_counts, 0, sizeof(details->where_counts));
@@ -3492,34 +3516,39 @@ static boolean card_details_steam_sign_in(
 	return TRUE;
 }
 
-/* a map's row: its name, and where it is (coloured) */
+/* a map's row: its name and (how many of its tags come from it), and whether
+it is here (AVAILABLE), to be downloaded (MISSING) or not to be had (why:
+coloured) */
 static void card_details_map_row(
 	struct campaign_score_panel const *panel,
 	real x0,
 	real x1,
 	real y,
 	char const *name,
+	short tags,
 	short where)
 {
 	real_argb_color color;
-	char cut[40];
+	char cut[64];
+	char text[80];
 	char const *state = "...";
+	/* (the name as long as the row has room for, beside its tags' count and
+	its state) */
+	size_t most = (size_t)MAX((x1 - x0 - 110.0f) / 5.2f, 8.0f);
 
-	card_text_cut(cut, sizeof(cut), name, 20);
+	card_text_cut(cut, sizeof(cut), name, MIN(most, sizeof(cut) - 1));
+	snprintf(text, sizeof(text), "%s (%d)", cut, tags);
 	card_color(&color, 0.85f, 0.88f, 0.95f);
-	campaign_score_panel_text(panel, cut, NULL, x0, x1, y, 1.0f, _campaign_score_text_left, &color);
+	campaign_score_panel_text(panel, text, NULL, x0, x1, y, 1.0f, _campaign_score_text_left, &color);
 	switch (where)
 	{
 	case _tag_rebuild_map_here:
-		state = "HERE";
+		state = "AVAILABLE";
 		card_color(&color, 0.5f, 0.9f, 0.55f);
 		break;
 	case _tag_rebuild_map_archive:
-		state = "DOWNLOAD";
-		card_color(&color, 1.0f, 0.84f, 0.35f);
-		break;
 	case _tag_rebuild_map_steam:
-		state = "STEAM";
+		state = "MISSING";
 		card_color(&color, 1.0f, 0.84f, 0.35f);
 		break;
 	case _tag_rebuild_map_workshop:
@@ -3535,7 +3564,7 @@ static void card_details_map_row(
 		card_color(&color, 1.0f, 0.45f, 0.4f);
 		break;
 	case _tag_rebuild_map_no_archive:
-		state = "MISSING";
+		state = "NO ARCHIVE";
 		card_color(&color, 1.0f, 0.45f, 0.4f);
 		break;
 	default:
@@ -3545,170 +3574,324 @@ static void card_details_map_row(
 	campaign_score_panel_text(panel, state, NULL, x0, x1, y, 1.0f, _campaign_score_text_right, &color);
 }
 
-/* (PICTURES) its published pictures, from top to bottom of the panel: one
-or two in a row, three or four two by two, each its shape, downloaded as
-they are drawn (profile_pictures.c) */
+/* the carousel's picture shown: the next every so often, or as chosen */
+static short card_details_picture_now(
+	void)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	unsigned long now = system_milliseconds();
+
+	if (details->picture_count <= 0)
+		return NONE;
+	if (!details->picture_since)
+		details->picture_since = now | 1;
+	if (now - details->picture_since >= SOCIAL_CARD_PICTURE_MILLISECONDS)
+	{
+		details->picture_shown = (short)((details->picture_shown + 1) % details->picture_count);
+		details->picture_since = now | 1;
+	}
+	if (details->picture_shown < 0 || details->picture_shown >= details->picture_count)
+		details->picture_shown = 0;
+	return details->picture_shown;
+}
+
+static void card_details_picture_step(
+	short step)
+{
+	struct social_card_details *details = &social_menu.card_details;
+
+	if (details->picture_count <= 0)
+		return;
+	details->picture_shown = (short)((details->picture_shown + step + details->picture_count) % details->picture_count);
+	details->picture_since = system_milliseconds() | 1;
+}
+
+/* its published pictures, a carousel in the room given: the picture (its
+shape), and under it the last and next and which it is */
 static void card_details_pictures(
 	struct campaign_score_panel const *panel,
+	boolean draw,
 	real left,
 	real right,
 	real top,
 	real bottom)
 {
 	struct social_card_details const *details = &social_menu.card_details;
-	short count = details->picture_count;
-	short columns = (short)(count <= 2 ? count : 2);
-	short rows = (short)(count <= 2 ? 1 : 2);
-	real const gap = SOCIAL_CARD_HALF_GAP;
-	real cell_width = (right - left - gap * (columns - 1)) / columns;
-	real cell_height = (bottom - top - gap * (rows - 1)) / rows;
-	real width = cell_width;
+	real const line = panel->line_height;
+	real const controls = line + 6.0f;
+	real width = right - left;
 	real height = width * PROFILE_PICTURE_HEIGHT / PROFILE_PICTURE_WIDTH;
-	real x_start;
-	short index;
+	short shown = card_details_picture_now();
+	real x0;
+	real y0;
+	real_argb_color color;
+	char text[32];
 
-	if (count <= 0)
+	if (shown == NONE)
 		return;
-	if (height > cell_height)
+	if (height > bottom - top - controls - 4.0f)
 	{
-		height = cell_height;
+		height = bottom - top - controls - 4.0f;
 		width = height * PROFILE_PICTURE_WIDTH / PROFILE_PICTURE_HEIGHT;
 	}
-	x_start = (left + right) / 2.0f - (width * columns + gap * (columns - 1)) / 2.0f;
-	for (index = 0; index < count; index++)
+	x0 = (left + right) / 2.0f - width / 2.0f;
+	y0 = top;
+	if (draw)
 	{
-		real x0 = x_start + (width + gap) * (index % columns);
-		real y0 = top + (height + gap) * (index / columns);
-		struct bitmap_data *bitmap = profile_pictures_bitmap(details->id, details->pictures[index]);
-		rectangle2d bounds;
+		struct bitmap_data *bitmap = profile_pictures_bitmap(details->id, details->pictures[shown]);
 
 		campaign_score_panel_quad(panel, x0, y0, x0 + width, y0 + height, 0xFF202830UL);
-		if (!bitmap)
+		if (bitmap)
 		{
-			real_argb_color color;
+			rectangle2d bounds;
 
-			card_color(&color, 0.6f, 0.66f, 0.75f);
-			campaign_score_panel_text(panel, "...", NULL, x0, x0 + width, y0 + height / 2.0f - panel->line_height / 2.0f,
-				1.0f, _campaign_score_text_center, &color);
-			continue;
+			bounds.x0 = (short)(panel->left + x0 * panel->scale);
+			bounds.y0 = (short)(panel->top + y0 * panel->scale);
+			bounds.x1 = (short)(panel->left + (x0 + width) * panel->scale);
+			bounds.y1 = (short)(panel->top + (y0 + height) * panel->scale);
+			draw_bitmap_in_rect(bitmap, &bounds, NULL, NULL, 0xFFFFFFFFUL, NULL, TRUE);
 		}
-		bounds.x0 = (short)(panel->left + x0 * panel->scale);
-		bounds.y0 = (short)(panel->top + y0 * panel->scale);
-		bounds.x1 = (short)(panel->left + (x0 + width) * panel->scale);
-		bounds.y1 = (short)(panel->top + (y0 + height) * panel->scale);
-		draw_bitmap_in_rect(bitmap, &bounds, NULL, NULL, 0xFFFFFFFFUL, NULL, TRUE);
+		else
+		{
+			card_color(&color, 0.6f, 0.66f, 0.75f);
+			campaign_score_panel_text(panel, "...", NULL, x0, x0 + width, y0 + height / 2.0f - line / 2.0f, 1.0f,
+				_campaign_score_text_center, &color);
+		}
+		campaign_score_panel_frame(panel, x0, y0, x0 + width, y0 + height, CAMPAIGN_SCORE_CARD_RULE);
+	}
+	if (details->picture_count < 2)
+		return;
+	y0 += height + 4.0f;
+	card_slot_button(panel, draw, SOCIAL_CARD_SLOT_PICTURE_LAST, x0, y0, x0 + SOCIAL_CARD_SCROLL_WIDTH, y0 + controls,
+		"<", TRUE);
+	card_slot_button(panel, draw, SOCIAL_CARD_SLOT_PICTURES, x0 + width - SOCIAL_CARD_SCROLL_WIDTH, y0, x0 + width,
+		y0 + controls, ">", TRUE);
+	if (draw)
+	{
+		snprintf(text, sizeof(text), "%d OF %d", shown + 1, details->picture_count);
+		card_color(&color, 0.6f, 0.66f, 0.75f);
+		campaign_score_panel_text(panel, text, NULL, x0, x0 + width, y0 + 3.0f, 1.0f, _campaign_score_text_center,
+			&color);
 	}
 }
 
-/* the details, where the creator profile was: its bottom */
-static real card_details_layout(
+/* a list of its maps (of a kind), in one column or flowed over two (x0 to
+x1, and x2 to x3: the same for one), from its title down to the bottom: its
+rows, and UP and DOWN by its title when they do not all fit */
+static void card_details_map_list(
 	struct campaign_score_panel const *panel,
+	boolean draw,
+	short kind,
+	char const *title,
+	real x0,
+	real x1,
+	real x2,
+	real x3,
+	real y,
+	real bottom,
+	real row,
+	real header_right)
+{
+	struct social_card_details *details = &social_menu.card_details;
+	short columns = x2 == x0 ? 1 : 2;
+	short count = (short)MIN(details->map_counts[kind], SOCIAL_CARD_DETAILS_MAPS);
+	short lines = (short)MAX((bottom - y - row - 2.0f) / row, 1.0f);
+	short room = (short)(lines * columns);
+	short most = (short)MAX(count - room, 0);
+	real const right = columns == 2 ? x3 : x1;
+	real_argb_color color;
+	char text[64];
+	short index;
+
+	details->scroll_room[kind] = room;
+	details->scroll[kind] = (short)PIN(details->scroll[kind], 0, most);
+	if (draw)
+	{
+		snprintf(text, sizeof(text), "%s (%d)", title, details->map_counts[kind]);
+		card_color(&color, 0.95f, 0.95f, 0.95f);
+		campaign_score_panel_text(panel, text, NULL, x0, right, y, 1.0f, _campaign_score_text_left, &color);
+	}
+	/* (more than fit: scrolled, by the buttons at its title's right) */
+	if (count > room)
+	{
+		real const button = SOCIAL_CARD_SCROLL_WIDTH;
+		real const top = y - 2.0f;
+		real const height = panel->line_height + 4.0f;
+		short const slot = (short)(SOCIAL_CARD_SLOT_SCROLL + kind * 2);
+		/* (left of SHOW PREVIEW, when it is there) */
+		real const right = header_right;
+
+		card_slot_button(panel, draw, slot, right - button * 2.0f - 4.0f, top, right - button - 4.0f, top + height, "UP",
+			details->scroll[kind] > 0);
+		card_slot_button(panel, draw, (short)(slot + 1), right - button, top, right, top + height, "DOWN",
+			details->scroll[kind] < most);
+		if (draw)
+		{
+			snprintf(text, sizeof(text), "%d-%d", details->scroll[kind] + 1, MIN(details->scroll[kind] + room, count));
+			card_color(&color, 0.6f, 0.66f, 0.75f);
+			campaign_score_panel_text(panel, text, NULL, x0, right - button * 2.0f - 12.0f, y, 1.0f,
+				_campaign_score_text_right, &color);
+		}
+	}
+	if (!draw)
+		return;
+	for (index = 0; index < room && details->scroll[kind] + index < count; index++)
+	{
+		short map = (short)(details->scroll[kind] + index);
+		boolean second = index >= lines;
+		real const top = y + row * ((second ? index - lines : index) + 1) + 2.0f;
+
+		card_details_map_row(panel, second ? x2 : x0, second ? x3 : x1, top, details->maps[kind][map],
+			details->map_tags[kind][map], details->wheres[kind][map]);
+	}
+}
+
+/* the details, where the card was, as tall as the creator profile (to
+bottom): its name, revision, downloads and size; its maps (Custom Edition's
+and MCC's, here or not) with its pictures beside them; its tags of each
+category; and DOWNLOAD and BACK. Its bottom */
+static real card_details_layout(
+	struct social_card_fonts const *fonts,
 	boolean draw,
 	real left,
 	real right,
-	real third,
 	real row,
-	real y)
+	real y,
+	real bottom)
 {
-	static char const *const kind_names[NUMBER_OF_TAG_REBUILD_MAP_KINDS] = { "CUSTOM EDITION", "MCC", "STOCK" };
+	struct campaign_score_panel const *panel = &fonts->text;
 	struct social_card_details *details = &social_menu.card_details;
 	real const line = panel->line_height;
 	real const middle = (left + right) / 2.0f;
+	real const buttons_height = line + 8.0f;
 	real_argb_color color;
 	char text[256];
 	char cut[48];
 	long into;
 	short local = card_details_local(&into);
 	short kind;
-	short index;
-	boolean lists;
-	real pictures_top;
+	short maps = 0;
+	boolean ours = !strcmp(tag_rebuild_id(), details->id);
+	short state = tag_rebuild_state();
+	real tags_top;
+	real lists_bottom;
+	real maps_right = right;
 
 	if (draw)
 		card_details_update();
+	for (kind = 0; kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
+		maps += kind != _tag_rebuild_maps_stock ? details->map_counts[kind] : 0;
 
-	/* its name and revision, whose, how many downloaded it, and what this
-	machine has of it */
+	/* its name and downloads; its revision (a boosted one's owner) and size */
 	if (draw)
 	{
+		boolean boosted = details->slot >= SOCIAL_CARD_SLOT_BOOSTED;
+
 		card_text_cut(cut, sizeof(cut), details->name, 40);
 		card_color(&color, 0.95f, 0.95f, 0.95f);
-		campaign_score_panel_text(panel, cut, NULL, left, right, y, 1.0f, _campaign_score_text_left, &color);
+		campaign_score_panel_text(&fonts->title, cut, NULL, left, right, y, 1.0f, _campaign_score_text_left, &color);
 		snprintf(text, sizeof(text), "%ld DOWNLOAD%s", details->downloads, details->downloads == 1 ? "" : "S");
 		card_color(&color, 1.0f, 0.84f, 0.35f);
-		campaign_score_panel_text(panel, text, NULL, left, right, y, 1.0f, _campaign_score_text_right, &color);
+		campaign_score_panel_text(panel, text, NULL, left, right, y + (fonts->title.line_height - line) / 2.0f, 1.0f,
+			_campaign_score_text_right, &color);
 		card_text_cut(cut, sizeof(cut), details->owner, 24);
-		snprintf(text, sizeof(text), "REVISION %ld, BY %s", details->revision, cut);
-		card_color(&color, 0.6f, 0.66f, 0.75f);
-		campaign_score_panel_text(panel, text, NULL, left, right, y + row, 1.0f, _campaign_score_text_left, &color);
-		if (local == _card_local_incomplete)
-			snprintf(text, sizeof(text), "%s WITHOUT SOME OF ITS TAGS (%ld OF %d)",
-				port_tag_profiles_downloaded(into) ? "DOWNLOADED" : "YOURS, HERE", port_tag_profiles_tag_count(into),
-				details->tag_count);
+		if (boosted)
+			snprintf(text, sizeof(text), "REVISION %ld, BY %s", details->revision, cut);
 		else
-			snprintf(text, sizeof(text), "%s", local == _card_local_own ? "YOURS: TAG PROFILES HAS IT" :
-				local == _card_local_current ? "DOWNLOADED" : local == _card_local_older ?
-				"AN OLDER REVISION DOWNLOADED" : "NOT DOWNLOADED");
-		campaign_score_panel_text(panel, text, NULL, left, right, y + row, 1.0f, _campaign_score_text_right, &color);
+			snprintf(text, sizeof(text), "REVISION %ld", details->revision);
+		card_color(&color, 0.6f, 0.66f, 0.75f);
+		campaign_score_panel_text(panel, text, NULL, left, right, y + fonts->title.line_height + 2.0f, 1.0f,
+			_campaign_score_text_left, &color);
+		if (details->had)
+			snprintf(text, sizeof(text), "%d SOURCE MAP%s, %d TAG%s", maps, maps == 1 ? "" : "S", details->tag_count,
+				details->tag_count == 1 ? "" : "S");
+		else
+			snprintf(text, sizeof(text), "...");
+		campaign_score_panel_text(panel, text, NULL, left, right, y + fonts->title.line_height + 2.0f, 1.0f,
+			_campaign_score_text_right, &color);
 	}
-	y += row * 2.0f + 2.0f;
+	y += fonts->title.line_height + 2.0f + row + SOCIAL_CARD_GAP - 4.0f;
 	if (draw)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
 
-	/* its maps, of each kind; or (PICTURES) its pictures, over them and its
-	tags */
-	lists = draw && !details->pictures_shown;
-	pictures_top = y;
-	for (kind = 0; lists && kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
-	{
-		real const x0 = left + (third + SOCIAL_CARD_HALF_GAP) * kind;
-		real const x1 = x0 + third;
-		short count = details->map_counts[kind];
-		short shown = (short)MIN(count, SOCIAL_CARD_DETAILS_MAP_LINES);
+	/* (from the bottom up: the buttons, a line of what it is doing or why
+	maps are missing, its tags of each category) */
+	tags_top = bottom - buttons_height - 4.0f - row - 2.0f - SOCIAL_CARD_GAP - (row * 3.0f + 2.0f) - SOCIAL_CARD_GAP;
+	lists_bottom = tags_top - SOCIAL_CARD_GAP + 4.0f;
 
-		snprintf(text, sizeof(text), "%s MAPS (%d)", kind_names[kind], count);
-		card_color(&color, 0.95f, 0.95f, 0.95f);
-		campaign_score_panel_text(panel, details->had ? text : kind_names[kind], NULL, x0, x1, y, 1.0f,
-			_campaign_score_text_center, &color);
-		if (!details->had || !count)
+	/* its maps: Custom Edition's and MCC's (none of a kind: no list of it,
+	the other's over both columns); its pictures at their right (one list),
+	or (two) in place of the second as SHOW PREVIEW asks */
+	{
+		boolean custom = details->map_counts[_tag_rebuild_maps_custom] > 0;
+		boolean mcc = details->map_counts[_tag_rebuild_maps_mcc] > 0;
+		boolean both = details->had && custom && mcc;
+		real half;
+		real second;
+
+		if (details->picture_count > 0 && !both)
 		{
-			card_color(&color, 0.6f, 0.66f, 0.75f);
-			campaign_score_panel_text(panel, details->had ? "NONE" : "...", NULL, x0, x1, y + row + 2.0f, 1.0f,
-				_campaign_score_text_left, &color);
-			continue;
+			maps_right = left + (right - left) * 0.62f;
+			card_details_pictures(panel, draw, maps_right + SOCIAL_CARD_HALF_GAP, right, y,
+				lists_bottom - SOCIAL_CARD_GAP);
 		}
-		/* (more than fit: the last line says how many more) */
-		if (count > SOCIAL_CARD_DETAILS_MAP_LINES)
-			shown--;
-		for (index = 0; index < shown && index < SOCIAL_CARD_DETAILS_MAPS; index++)
-			card_details_map_row(panel, x0, x1, y + row * (index + 1) + 2.0f, details->maps[kind][index],
-				details->wheres[kind][index]);
-		if (count > shown)
+		half = (maps_right - left - SOCIAL_CARD_HALF_GAP) / 2.0f;
+		second = left + half + SOCIAL_CARD_HALF_GAP;
+		if (!both || details->picture_count <= 0)
+			details->preview = FALSE;
+		/* (SHOW PREVIEW at the lists' top right) */
+		if (both && details->picture_count > 0)
 		{
-			snprintf(text, sizeof(text), "AND %d MORE", count - shown);
-			card_color(&color, 0.6f, 0.66f, 0.75f);
-			campaign_score_panel_text(panel, text, NULL, x0, x1, y + row * (shown + 1) + 2.0f, 1.0f,
-				_campaign_score_text_left, &color);
+			real const width = SOCIAL_CARD_DETAILS_WIDTH * 1.6f;
+
+			card_slot_button(panel, draw, SOCIAL_CARD_SLOT_PREVIEW, right - width, y - 2.0f, right,
+				y + line + 2.0f, details->preview ? "HIDE PREVIEW" : "SHOW PREVIEW", TRUE);
+		}
+		if (both && details->preview)
+		{
+			card_details_map_list(panel, draw, _tag_rebuild_maps_custom, "CUSTOM EDITION", left, left + half, left,
+				left + half, y, lists_bottom, row, left + half);
+			card_details_pictures(panel, draw, second, right, y + row + 2.0f, lists_bottom - SOCIAL_CARD_GAP);
+			if (draw)
+				campaign_score_panel_quad(panel, second - SOCIAL_CARD_HALF_GAP / 2.0f, y,
+					second - SOCIAL_CARD_HALF_GAP / 2.0f + 1.0f, lists_bottom, CAMPAIGN_SCORE_CARD_RULE);
+		}
+		else
+
+		if (!details->had || (!custom && !mcc))
+		{
+			if (draw)
+			{
+				card_color(&color, 0.6f, 0.66f, 0.75f);
+				campaign_score_panel_text(panel, !details->had ? "..." : "ITS TAGS ARE ALL THE STOCK GAME'S", NULL, left,
+					maps_right, y, 1.0f, _campaign_score_text_left, &color);
+			}
+		}
+		else if (custom && mcc)
+		{
+			card_details_map_list(panel, draw, _tag_rebuild_maps_custom, "CUSTOM EDITION", left, left + half, left,
+				left + half, y, lists_bottom, row, left + half);
+			card_details_map_list(panel, draw, _tag_rebuild_maps_mcc, "MCC", second, maps_right, second, maps_right, y,
+				lists_bottom, row, details->picture_count > 0 ? right - SOCIAL_CARD_DETAILS_WIDTH * 1.6f - 8.0f : maps_right);
+			if (draw)
+				campaign_score_panel_quad(panel, second - SOCIAL_CARD_HALF_GAP / 2.0f, y,
+					second - SOCIAL_CARD_HALF_GAP / 2.0f + 1.0f, lists_bottom, CAMPAIGN_SCORE_CARD_RULE);
+		}
+		else
+		{
+			kind = custom ? _tag_rebuild_maps_custom : _tag_rebuild_maps_mcc;
+			card_details_map_list(panel, draw, kind, custom ? "CUSTOM EDITION" : "MCC", left, left + half, second,
+				maps_right, y, lists_bottom, row, maps_right);
 		}
 	}
-	if (lists)
-	{
-		real const bottom = y + row * (SOCIAL_CARD_DETAILS_MAP_LINES + 1);
-		real const gap = SOCIAL_CARD_HALF_GAP / 2.0f;
-
-		campaign_score_panel_quad(panel, left + third + gap, y, left + third + gap + 1.0f, bottom,
-			CAMPAIGN_SCORE_CARD_RULE);
-		campaign_score_panel_quad(panel, left + third * 2.0f + SOCIAL_CARD_HALF_GAP + gap, y,
-			left + third * 2.0f + SOCIAL_CARD_HALF_GAP + gap + 1.0f, bottom, CAMPAIGN_SCORE_CARD_RULE);
-	}
-	y += row * (SOCIAL_CARD_DETAILS_MAP_LINES + 1) + 2.0f + SOCIAL_CARD_GAP - 4.0f;
-	if (lists)
+	y = tags_top - SOCIAL_CARD_GAP;
+	if (draw)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
-	y += SOCIAL_CARD_GAP;
+	y = tags_top;
 
 	/* its tags, of each category (four a row, two rows) */
-	if (lists)
+	if (draw)
 	{
 		real const quarter = (right - left - SOCIAL_CARD_HALF_GAP * 3.0f) / 4.0f;
 		short cell = 0;
@@ -3733,68 +3916,54 @@ static real card_details_layout(
 		}
 	}
 	y += row * 3.0f + 2.0f + SOCIAL_CARD_GAP - 4.0f;
-	if (draw && details->pictures_shown)
-		card_details_pictures(panel, left, right, pictures_top, y - 4.0f);
 	if (draw)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
-	y += SOCIAL_CARD_GAP;
+	y += SOCIAL_CARD_GAP - 2.0f;
 
-	/* what it is doing, and why its maps are missing and what to do (what
-	is missing and where from, and the maps' KEEP, its DOWNLOAD's question
-	says: a screen of its own) */
+	/* a line, when there is something to say: why its maps can't be had,
+	else what it is doing (not its plan's own word, the lists say that) */
 	if (draw)
 	{
 		boolean warning = details->steam_declined;
-		char second[160] = "";
 
+		text[0] = 0;
 		if (details->steam_declined)
-		{
-			snprintf(text, sizeof(text), "NOT SIGNED IN TO STEAM: THIS TAG PROFILE CAN'T BE DOWNLOADED.");
-			snprintf(second, sizeof(second), "ITS MCC MAPS COME FROM THE STEAM WORKSHOP. DOWNLOAD ASKS AGAIN.");
-		}
-		else
+			snprintf(text, sizeof(text), "NOT SIGNED IN TO STEAM: ITS MCC MAPS CAN'T BE DOWNLOADED. DOWNLOAD ASKS AGAIN.");
+		else if (details->where_counts[_tag_rebuild_map_failed])
+			snprintf(text, sizeof(text), "FAILED: %d MAP%s COULD NOT BE DOWNLOADED (DEBUG.TXT SAYS WHY).",
+				details->where_counts[_tag_rebuild_map_failed],
+				details->where_counts[_tag_rebuild_map_failed] == 1 ? "" : "S");
+		else if (details->where_counts[_tag_rebuild_map_workshop] && !steam_downloads_supported())
+			snprintf(text, sizeof(text), "THIS BUILD CAN'T REACH STEAM: ITS MCC MAPS CAN'T BE DOWNLOADED HERE.");
+		else if (details->where_counts[_tag_rebuild_map_no_archive])
+			snprintf(text, sizeof(text), "THIS BUILD HAS NO MAP ARCHIVE: ADD ITS MAPS TO CUSTOM_MAPS.");
+		else if (details->where_counts[_tag_rebuild_map_steam] && !steam_downloads_signed_in())
+			snprintf(text, sizeof(text), "ITS MCC MAPS COME FROM THE STEAM WORKSHOP: A SIGN-IN IS ASKED FOR.");
+		else if (details->where_counts[_tag_rebuild_map_missing])
+			snprintf(text, sizeof(text), "NOT IN ARCHIVE: THE MAP ARCHIVE HAS NO COPY OF THAT MAP.");
+		else if (details->where_counts[_tag_rebuild_map_workshop])
+			snprintf(text, sizeof(text), "NO ITEM: NO STEAM WORKSHOP ITEM IS KNOWN FOR THAT MCC MAP.");
+		else if (!(ours && state == _tag_rebuild_planned) && details->status[0])
 		{
 			snprintf(text, sizeof(text), "%s", details->status);
 			upper_text(text);
-			if (details->where_counts[_tag_rebuild_map_failed])
-				snprintf(second, sizeof(second), "FAILED: %d MAP%s COULD NOT BE DOWNLOADED (DEBUG.TXT SAYS WHY).",
-					details->where_counts[_tag_rebuild_map_failed],
-					details->where_counts[_tag_rebuild_map_failed] == 1 ? "" : "S");
-			else if (details->where_counts[_tag_rebuild_map_workshop] && !steam_downloads_supported())
-				snprintf(second, sizeof(second), "THIS BUILD CAN'T REACH STEAM: ITS MCC MAPS CAN'T BE DOWNLOADED HERE.");
-			else if (details->where_counts[_tag_rebuild_map_no_archive])
-				snprintf(second, sizeof(second), "THIS BUILD HAS NO MAP ARCHIVE: ADD ITS MAPS TO CUSTOM_MAPS.");
-			else if (details->where_counts[_tag_rebuild_map_steam] && !steam_downloads_signed_in())
-				snprintf(second, sizeof(second), "ITS MCC MAPS COME FROM THE STEAM WORKSHOP: A SIGN-IN IS ASKED FOR.");
-			else if (details->where_counts[_tag_rebuild_map_missing])
-				snprintf(second, sizeof(second), "NOT IN ARCHIVE: THE MAP ARCHIVE HAS NO COPY OF THAT MAP.");
-			else if (details->where_counts[_tag_rebuild_map_workshop])
-				snprintf(second, sizeof(second), "NO ITEM: NO STEAM WORKSHOP ITEM IS KNOWN FOR THAT MCC MAP.");
 		}
 		card_color(&color, warning ? 1.0f : 0.6f, warning ? 0.84f : 0.66f, warning ? 0.35f : 0.75f);
 		campaign_score_panel_text(panel, text, NULL, left, right, y, 1.0f, _campaign_score_text_center, &color);
-		if (second[0])
-		{
-			card_color(&color, 0.85f, 0.88f, 0.95f);
-			campaign_score_panel_text(panel, second, NULL, left, right, y + row, 1.0f, _campaign_score_text_center,
-				&color);
-		}
 	}
-	y += row * 2.0f + 2.0f;
+	y += row + 2.0f;
 
-	/* DOWNLOAD (its question a screen of its own) and BACK */
+	/* DOWNLOAD (its question a screen of its own: what is missing, and
+	whether the maps are kept) or UPDATE */
 	{
-		short state = tag_rebuild_state();
-		boolean ours = !strcmp(tag_rebuild_id(), details->id);
 		real const width = SOCIAL_CARD_ACTION_WIDTH;
-		short buttons = details->picture_count ? 3 : 2;
-		real x0 = middle - (width * buttons + SOCIAL_CARD_HALF_GAP * (buttons - 1)) / 2.0f;
-		real const y1 = y + line + 8.0f;
+		real x0 = middle - width / 2.0f;
+		real const y1 = y + buttons_height;
 		char const *label;
 		boolean enabled = FALSE;
 
 		if (local == _card_local_own)
-			label = "YOU HAVE IT";
+			label = "YOURS";
 		else if (local == _card_local_current)
 			label = "DOWNLOADED";
 		else if (card_details_blocked())
@@ -3803,27 +3972,16 @@ static real card_details_layout(
 		else if (ours && (state == _tag_rebuild_downloading || state == _tag_rebuild_extracting))
 			label = "DOWNLOADING...";
 		else if (ours && state == _tag_rebuild_planned)
-			label = local == _card_local_older ? "UPDATE" : local == _card_local_incomplete ? "DOWNLOAD THE REST" :
-				"DOWNLOAD", enabled = TRUE;
+			label = local == _card_local_older ? "UPDATE" : "DOWNLOAD", enabled = TRUE;
 		else if (!ours && !details->busy && !card_rebuild_working())
 			label = "TRY AGAIN", enabled = TRUE;
 		else
-			label = "DOWNLOAD";
+			label = local == _card_local_older ? "UPDATE" : "DOWNLOAD";
+		/* (BACK: the screen's, which comes back to the creator profile) */
 		card_slot_button(panel, draw, SOCIAL_CARD_SLOT_DOWNLOAD, x0, y, x0 + width, y1, label, enabled);
-		x0 += width + SOCIAL_CARD_HALF_GAP;
-		if (details->picture_count)
-		{
-			char pictures_label[32];
-
-			snprintf(pictures_label, sizeof(pictures_label), details->pictures_shown ? "MAPS AND TAGS" : "PICTURES (%d)",
-				details->picture_count);
-			card_slot_button(panel, draw, SOCIAL_CARD_SLOT_PICTURES, x0, y, x0 + width, y1, pictures_label, TRUE);
-			x0 += width + SOCIAL_CARD_HALF_GAP;
-		}
-		card_slot_button(panel, draw, SOCIAL_CARD_SLOT_BACK, x0, y, x0 + width, y1, "BACK", TRUE);
 		y = y1 + 4.0f;
 	}
-	return y;
+	return MAX(y, bottom);
 }
 
 /* the card, from its top: its height, drawn or not */
@@ -3847,8 +4005,26 @@ static real card_layout(
 	another's what they are doing) */
 	real const emblem = player->had ? fonts->title.line_height + row * (self ? 1.0f : 2.0f) : 0.0f;
 	real const head_left = player->had ? left + emblem + 8.0f : left;
+	boolean creator = card_interactive && social_menu.card_creator && player->had;
+	real spare = 0.0f;
 	short index;
 
+	/* (a tag profile's details: in place of all of it, the head too, as
+	tall as the creator profile it was opened from) */
+	if (creator && social_menu.card_details.open)
+	{
+		static boolean measuring;
+		real bottom;
+
+		if (measuring)
+			return 0.0f;
+		measuring = TRUE;
+		social_menu.card_details.open = FALSE;
+		bottom = card_layout(fonts, FALSE) - (SOCIAL_CARD_PADDING - 4.0f);
+		social_menu.card_details.open = TRUE;
+		measuring = FALSE;
+		return card_details_layout(fonts, draw, left, right, row, y, bottom) + SOCIAL_CARD_PADDING - 4.0f;
+	}
 	if (draw && player->had)
 		social_extensions_card_draw_emblem(panel, self, player->code, player->name, left, y, emblem);
 	/* the name, and (one's own alone: a code is given by its player) the
@@ -3907,12 +4083,22 @@ static real card_layout(
 	if (draw)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
+	/* (the rank and its XP: the service record's; on the creator profile
+	its room the tag profiles' lists') */
 	if (self || player->had)
 	{
-		y = social_extensions_card_draw_section(panel, draw, self, player->code, player->name, left, right, y, row);
-		if (draw)
+		real const top = y;
+
+		y = social_extensions_card_draw_section(panel, draw && !creator, self, player->code, player->name, left, right,
+			y, row);
+		if (draw && !creator)
 			campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 		y += SOCIAL_CARD_GAP;
+		if (creator)
+		{
+			spare = y - top;
+			y = top;
+		}
 	}
 	if (!player->had)
 	{
@@ -3935,11 +4121,8 @@ static real card_layout(
 	}
 
 	/* (what they made, in place of all that follows) */
-	if (card_interactive && social_menu.card_creator)
-	{
-		return (social_menu.card_details.open ? card_details_layout(panel, draw, left, right, third, row, y) :
-			card_creator_layout(panel, draw, self, left, right, third, row, y)) + SOCIAL_CARD_PADDING - 4.0f;
-	}
+	if (creator)
+		return card_creator_layout(panel, draw, self, left, right, third, row, y, spare) + SOCIAL_CARD_PADDING - 4.0f;
 
 	/* the totals: multiplayer's, the campaign's and Firefight's */
 	{
@@ -4212,9 +4395,23 @@ static boolean card_press(
 		return card_details_download();
 	case SOCIAL_CARD_SLOT_BACK:
 		return social_menu_card_back();
+	case SOCIAL_CARD_SLOT_PREVIEW:
+		social_menu.card_details.preview = !social_menu.card_details.preview;
+		return TRUE;
 	case SOCIAL_CARD_SLOT_PICTURES:
-		social_menu.card_details.pictures_shown = !social_menu.card_details.pictures_shown &&
-			social_menu.card_details.picture_count > 0;
+	case SOCIAL_CARD_SLOT_PICTURE_LAST:
+		card_details_picture_step((short)(id == SOCIAL_CARD_SLOT_PICTURES ? 1 : -1));
+		return TRUE;
+	}
+	/* (a list of its maps scrolled, by a row) */
+	if (id >= SOCIAL_CARD_SLOT_SCROLL && id < SOCIAL_CARD_SLOT_SCROLL + _tag_rebuild_maps_stock * 2)
+	{
+		struct social_card_details *details = &social_menu.card_details;
+		short kind = (short)((id - SOCIAL_CARD_SLOT_SCROLL) / 2);
+		short most = (short)MAX(MIN(details->map_counts[kind], SOCIAL_CARD_DETAILS_MAPS) - details->scroll_room[kind], 0);
+
+		details->scroll[kind] = (short)PIN(details->scroll[kind] + ((id - SOCIAL_CARD_SLOT_SCROLL) % 2 ? 1 : -1), 0,
+			most);
 		return TRUE;
 	}
 	return FALSE;
@@ -4238,8 +4435,23 @@ BACK, else the top's */
 static void card_focus_settle(
 	void)
 {
-	if (social_menu.card_focus == SOCIAL_CARD_SLOT_NONE || card_slot_find(social_menu.card_focus) != NONE)
+	short focus = social_menu.card_focus;
+
+	if (focus == SOCIAL_CARD_SLOT_NONE || card_slot_find(focus) != NONE)
 		return;
+	/* (a list's UP or DOWN, at its end: the other) */
+	if (focus >= SOCIAL_CARD_SLOT_SCROLL && focus < SOCIAL_CARD_SLOT_SCROLL + _tag_rebuild_maps_stock * 2 &&
+		card_slot_find((short)(focus ^ 1)) != NONE)
+	{
+		social_menu.card_focus = (short)(focus ^ 1);
+		return;
+	}
+	/* (a profile's details: its first button drawn, else the button bar's) */
+	if (social_menu.card_details.open)
+	{
+		social_menu.card_focus = social_menu.card_slot_count ? social_menu.card_slots[0].id : SOCIAL_CARD_SLOT_NONE;
+		return;
+	}
 	social_menu.card_focus = card_slot_find(SOCIAL_CARD_SLOT_BACK) != NONE ? SOCIAL_CARD_SLOT_BACK :
 		SOCIAL_CARD_SLOT_TOP;
 }
@@ -5648,6 +5860,9 @@ boolean social_menu_back(
 	void)
 {
 	social_menu.confirming_kind = NONE;
+	/* (a tag profile's details shown: back to the creator profile) */
+	if (social_menu_card_back())
+		return TRUE;
 	/* (the setup is left by its DONE) */
 	if (!social_menu.depth && social_menu.list == _list_setup && !social_setup.finished)
 	{

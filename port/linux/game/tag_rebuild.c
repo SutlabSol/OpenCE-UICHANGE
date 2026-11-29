@@ -542,8 +542,8 @@ static boolean plan_maps(
 
 Two downloads at a time: the map archive's (its maps the lightest first) and
 Steam's (its Workshop items the lightest first, their sizes asked of it),
-MCC's shared files with them; and a map a tick its tags taken out, as soon
-as it is here. A map not had (not downloaded, not opened) leaves its tags
+MCC's shared files with them; and once every download is done, a map a
+tick its tags taken out. A map not had (not downloaded, not opened) leaves its tags
 out, and the rest goes on: the profile made without them (incomplete). */
 
 static void unit_fail(
@@ -808,8 +808,8 @@ static void shared_lane(
 
 static void extract_map(struct rebuild_job *job, short map_index);
 
-/* a map here a tick, its tags taken out: MCC's once MCC's shared files are
-in (they are read with them). Its row done once all its maps are */
+/* (every download done) a map here a tick, its tags taken out. Its row
+done once all its maps are */
 static void extract_step(
 	struct rebuild_job *job)
 {
@@ -817,6 +817,13 @@ static void extract_step(
 		rebuild.units[rebuild.shared_unit].state == _unit_downloading;
 	short index;
 
+	/* (not before every map is downloaded: the downloads first, then the
+	tags taken out of them all) */
+	for (index = 0; index < rebuild.unit_count; index++)
+	{
+		if (rebuild.units[index].state == _unit_waiting || rebuild.units[index].state == _unit_downloading)
+			return;
+	}
 	for (index = 0; index < job->map_count; index++)
 	{
 		struct rebuild_map *map = &job->maps[index];
@@ -1177,7 +1184,7 @@ static void units_build(
 					unit->kind = _unit_here;
 					unit->state = _unit_ready;
 					snprintf(unit->detail, sizeof(unit->detail), "%s", map->source == _map_source_mcc ?
-						"Here, in mcc_maps" : "Here, in custom_maps");
+						"Already in mcc_maps" : "Already in custom_maps");
 					break;
 				case _map_archive:
 					unit->kind = _unit_archive;
@@ -1544,6 +1551,34 @@ boolean tag_rebuild_map(
 	return FALSE;
 }
 
+short tag_rebuild_map_tags(
+	short kind,
+	short index)
+{
+	struct rebuild_job const *job = rebuild.job;
+	short count = 0;
+	short at;
+	short tag;
+
+	if (!job || rebuild.state < _tag_rebuild_planning || index < 0)
+		return 0;
+	if (kind == _tag_rebuild_maps_stock)
+	{
+		for (tag = 0; !index && tag < job->tag_count; tag++)
+			count += job->tags[tag].stock;
+		return count;
+	}
+	for (at = 0; at < job->map_count; at++)
+	{
+		if (!map_of_kind(&job->maps[at], kind) || index-- != 0)
+			continue;
+		for (tag = 0; tag < job->tag_count; tag++)
+			count += !job->tags[tag].stock && job->tags[tag].map_index == at;
+		return count;
+	}
+	return 0;
+}
+
 boolean tag_rebuild_steam_needed(
 	void)
 {
@@ -1805,6 +1840,8 @@ void tag_rebuild_draw(
 	short rows_fit;
 	short first = 0;
 	short shown;
+	short order[REBUILD_UNITS];
+	short order_count;
 	rectangle2d panel;
 	rectangle2d bounds;
 	real_argb_color white;
@@ -1834,22 +1871,31 @@ void tag_rebuild_draw(
 		return;
 	padding = (short)(line / 2 + 1);
 	row_height = (short)(line * 2 + padding);
-	/* (as many rows as fit in nine tenths of the screen; more: those under
-	way and after them, and how many more) */
+	/* (as many rows as fit in nine tenths of the screen; more: the first
+	of the order, and how many more) */
 	rows_fit = (short)((screen_height * 9 / 10 - padding * 4 - line * 3) / row_height);
 	rows_fit = (short)MAX(rows_fit, 1);
-	if (rebuild.unit_count > rows_fit)
+	/* the rows' order: those downloading, then those waiting to, then those
+	downloaded (their tags being taken out, to be, or out), then those that
+	failed or are not to be had */
 	{
-		for (first = 0; first < rebuild.unit_count; first++)
-		{
-			short state = rebuild.units[first].state;
+		short rank;
 
-			if (state != _unit_done && state != _unit_skipped && state != _unit_failed)
-				break;
+		order_count = 0;
+		for (rank = 0; rank < 6; rank++)
+		{
+			for (index = 0; index < rebuild.unit_count && order_count < REBUILD_UNITS; index++)
+			{
+				short state = rebuild.units[index].state;
+				short its = state == _unit_downloading ? 0 : state == _unit_waiting ? 1 :
+					state == _unit_extracting ? 2 : state == _unit_ready ? 3 : state == _unit_done ? 4 : 5;
+
+				if (its == rank)
+					order[order_count++] = index;
+			}
 		}
-		first = (short)MAX(0, MIN(first - 1, rebuild.unit_count - (rows_fit - 1)));
 	}
-	shown = (short)MIN(rebuild.unit_count - first, rebuild.unit_count > rows_fit ? rows_fit - 1 : rows_fit);
+	shown = (short)MIN(order_count - first, order_count > rows_fit ? rows_fit - 1 : rows_fit);
 	width = (short)(screen_width * 6 / 10);
 	height = (short)(padding * 3 + line * 2 + row_height * shown + (rebuild.unit_count > rows_fit ? line : 0));
 	panel.x0 = (short)((screen_width - width) / 2);
@@ -1879,7 +1925,15 @@ void tag_rebuild_draw(
 	bounds.y0 = bounds.y1;
 	bounds.y1 = (short)(bounds.y0 + line);
 	if (working)
-		snprintf(text, sizeof(text), "Nothing to do but wait. A map that can't be had leaves its tags out.");
+	{
+		boolean downloading = FALSE;
+
+		for (index = 0; index < rebuild.unit_count && !downloading; index++)
+			downloading = rebuild.units[index].state == _unit_waiting || rebuild.units[index].state == _unit_downloading;
+		snprintf(text, sizeof(text), "%s", downloading ?
+			"Its maps are downloaded first, then its tags are taken out of them." :
+			"Every map is here: its tags are being taken out.");
+	}
 	else if (rebuild.state == _tag_rebuild_failed)
 		snprintf(text, sizeof(text), "%s", rebuild.message);
 	else if (rebuild.incomplete)
@@ -1892,7 +1946,7 @@ void tag_rebuild_draw(
 	bounds.y0 = (short)(bounds.y1 + padding);
 	for (index = first; index < first + shown; index++)
 	{
-		struct rebuild_unit const *unit = &rebuild.units[index];
+		struct rebuild_unit const *unit = &rebuild.units[order[index]];
 		char status[48];
 		char detail[200];
 		char size[24] = "";
@@ -1918,7 +1972,7 @@ void tag_rebuild_draw(
 				snprintf(status, sizeof(status), "DOWNLOADING");
 			break;
 		case _unit_ready:
-			snprintf(status, sizeof(status), unit->kind == _unit_here ? "HERE" : "DOWNLOADED");
+			snprintf(status, sizeof(status), "DOWNLOADED");
 			percent = 100;
 			break;
 		case _unit_extracting:
@@ -1970,10 +2024,10 @@ void tag_rebuild_draw(
 		}
 		bounds.y0 = (short)(bounds.y0 + row_height);
 	}
-	if (rebuild.unit_count > rows_fit)
+	if (order_count > rows_fit)
 	{
 		bounds.y1 = (short)(bounds.y0 + line);
-		snprintf(text, sizeof(text), "%d of %d shown", shown, rebuild.unit_count);
+		snprintf(text, sizeof(text), "%d of %d shown", shown, order_count);
 		checklist_text(font_index, scale, &bounds, &grey, 0, text);
 	}
 }

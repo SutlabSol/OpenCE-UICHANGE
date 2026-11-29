@@ -14,7 +14,7 @@ fingerprint checked against the owner's, and its settings and edits theirs.
 - Confirmed (tag_rebuild_confirm), the maps not here downloaded, two at a
   time: Custom Edition's from the archive and MCC's Workshop items installed
   by the Steam client (signed in: MCC's shared files with them), each the
-  lightest first; each map's tags taken out as soon as it is here, then its
+  lightest first; once all are here, each map's tags taken out, then its
   stock tags named, and their settings and edits set. A map not had (its
   download failed) leaves its tags out and the rest goes on: the profile is
   made without them (incomplete). A checklist (tag_rebuild_draw) shows it,
@@ -101,6 +101,8 @@ unsigned long tag_rebuild_tag_group(short tag);
 boolean tag_rebuild_tag_stock(short tag);
 short tag_rebuild_map_count(short kind);
 boolean tag_rebuild_map(short kind, short index, char const **name, short *where);
+/* ... and how many of its tags come from that map */
+short tag_rebuild_map_tags(short kind, short index);
 void tag_rebuild_missing(short *archive, unsigned long long *archive_bytes, short *steam, short *missing);
 /* whether some of its maps are Workshop items Steam is to install (a
 sign-in needed: tag_rebuild_confirm refuses without one) */

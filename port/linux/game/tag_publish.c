@@ -78,9 +78,11 @@ enum
 	_ask_raise,
 };
 
-/* the PUBLISH row's values, in its order ("": OFF) */
-static char const *const visibilities[] = { "", "public", "unlisted", "private" };
-static char const *const visibility_names[] = { "OFF", "PUBLIC", "UNLISTED", "PRIVATE" };
+/* (the most profiles waiting to be sent at once: PUBLISH, UPDATE CHANGES) */
+enum
+{
+	PUBLISH_PUSHES_QUEUED = 16,
+};
 
 /* the settings sent (port_tag_profiles.c's, but for "failed": this machine's) */
 static char const *const setting_keys[] = { "faction", "type", "class", "custom_type", "hud", "name", "pickup",
@@ -105,6 +107,10 @@ static struct
 	char raise_id[40];
 	unsigned long revisions_at;
 	boolean revisions_asked;
+	/* the profiles to send, as the player asked (PUBLISH, UPDATE CHANGES,
+	LISTING): a profile's changes are sent only then */
+	char pushes[PUBLISH_PUSHES_QUEUED][40];
+	short push_count;
 	/* the boosts to send (an id, on or off) */
 	struct
 	{
@@ -141,6 +147,44 @@ static struct
 } publish;
 
 /* ---------- private code */
+
+static short push_find(
+	char const *id)
+{
+	short index;
+
+	for (index = 0; id[0] && index < publish.push_count; index++)
+	{
+		if (!strcmp(publish.pushes[index], id))
+			return index;
+	}
+	return NONE;
+}
+
+static void push_remove(
+	char const *id)
+{
+	short index = push_find(id);
+
+	if (index == NONE)
+		return;
+	publish.push_count--;
+	memmove(&publish.pushes[index], &publish.pushes[index + 1],
+		(publish.push_count - index) * sizeof(publish.pushes[0]));
+}
+
+static boolean push_add(
+	char const *id)
+{
+	if (!id[0])
+		return FALSE;
+	if (push_find(id) != NONE)
+		return TRUE;
+	if (publish.push_count == PUBLISH_PUSHES_QUEUED)
+		return FALSE;
+	snprintf(publish.pushes[publish.push_count++], sizeof(publish.pushes[0]), "%s", id);
+	return TRUE;
+}
 
 static boolean publish_online(
 	void)
@@ -298,7 +342,9 @@ static void publish_next(
 			continue;
 		if (!strcmp(publish.failed_id, id) && now - publish.failed_at < PUBLISH_RETRY_MILLISECONDS)
 			continue;
-		if (visibility[0] && sent != port_tag_profiles_revision(profile) && tag_publish_allowed(profile))
+		/* (sent only as the player asked: PUBLISH, UPDATE CHANGES) */
+		if (visibility[0] && sent != port_tag_profiles_revision(profile) && tag_publish_allowed(profile) &&
+			push_find(id) != NONE)
 		{
 			if (!publish_body(profile, visibility, &json))
 			{
@@ -425,6 +471,7 @@ static void publish_answered(
 		if (answered && profile != NONE)
 		{
 			port_tag_profiles_published_set(profile, publish.visibility, publish.revision);
+			push_remove(publish.id);
 			platform_log("tag publish: %s published (%s, revision %ld)", port_tag_profiles_name(profile),
 				publish.visibility, publish.revision);
 		}
@@ -441,6 +488,7 @@ static void publish_answered(
 			platform_log("tag publish: %s was not taken (%d): %.200s", port_tag_profiles_name(profile), status,
 				publish.answer);
 			port_tag_profiles_published_set(profile, "", 0);
+			push_remove(publish.id);
 		}
 		else
 		{
@@ -647,54 +695,80 @@ boolean tag_publish_allowed(
 		(!strcmp(origin, "local") || !strcmp(origin, "copy"));
 }
 
-void tag_publish_state_text(
-	long profile,
-	char *text,
-	short size)
+boolean tag_publish_published(
+	long profile)
 {
-	long sent = 0;
-	char const *visibility = port_tag_profiles_published(profile, &sent);
-	short index;
+	char const *visibility = port_tag_profiles_published(profile, NULL);
 
-	if (port_tag_profiles_unreliable(profile))
-	{
-		snprintf(text, size, "OLD FORMAT");
-		return;
-	}
-	if (!tag_publish_allowed(profile))
-	{
-		snprintf(text, size, "-");
-		return;
-	}
-	for (index = 0; index < (short)NUMBEROF(visibilities) && strcmp(visibilities[index], visibility); index++)
-	{
-	}
-	if (index == (short)NUMBEROF(visibilities))
-		index = 0;
-	snprintf(text, size, "%s%s", visibility_names[index],
-		!publish_online() && index ? " (OFFLINE)" : (index && sent != port_tag_profiles_revision(profile)) ||
-		(!index && sent > 0) ? " (SENDING)" : "");
+	return tag_publish_allowed(profile) && visibility && visibility[0];
 }
 
-boolean tag_publish_step(
-	long profile,
-	short step)
+boolean tag_publish_unlisted(
+	long profile)
+{
+	char const *visibility = port_tag_profiles_published(profile, NULL);
+
+	/* (an earlier build's PRIVATE: unlisted, the nearest) */
+	return visibility && visibility[0] && strcmp(visibility, "public");
+}
+
+boolean tag_publish_changes(
+	long profile)
+{
+	long sent = 0;
+
+	if (!tag_publish_published(profile))
+		return FALSE;
+	port_tag_profiles_published(profile, &sent);
+	return sent != port_tag_profiles_revision(profile) && push_find(port_tag_profiles_id(profile)) == NONE;
+}
+
+boolean tag_publish_sending(
+	long profile)
 {
 	long sent = 0;
 	char const *visibility = port_tag_profiles_published(profile, &sent);
-	short count = (short)NUMBEROF(visibilities);
-	short index;
+
+	if (profile == NONE || !visibility)
+		return FALSE;
+	return push_find(port_tag_profiles_id(profile)) != NONE || (!visibility[0] && sent > 0);
+}
+
+boolean tag_publish_send(
+	long profile,
+	boolean unlisted)
+{
+	long sent = 0;
+	char const *visibility;
+	char const *wanted = unlisted ? "unlisted" : "public";
 
 	if (!tag_publish_allowed(profile))
 		return FALSE;
-	for (index = 0; index < count && strcmp(visibilities[index], visibility); index++)
-	{
-	}
-	index = (short)(((index == count ? 0 : index) + (step < 0 ? count - 1 : 1)) % count);
-	/* (the revision the server has kept: a new visibility is sent at once) */
-	port_tag_profiles_published_set(profile, visibilities[index], index ? 0 : sent);
+	visibility = port_tag_profiles_published(profile, &sent);
+	/* (a new listing: sent again, this revision too) */
+	if (!visibility || strcmp(visibility, wanted))
+		sent = 0;
+	if (!port_tag_profiles_published_set(profile, wanted, sent))
+		return FALSE;
+	/* (already the server's: nothing to send) */
+	if (sent == port_tag_profiles_revision(profile))
+		return TRUE;
 	publish.failed_id[0] = 0;
-	return TRUE;
+	return push_add(port_tag_profiles_id(profile));
+}
+
+boolean tag_publish_withdraw(
+	long profile)
+{
+	long sent = 0;
+
+	if (!tag_publish_published(profile))
+		return FALSE;
+	port_tag_profiles_published(profile, &sent);
+	push_remove(port_tag_profiles_id(profile));
+	publish.failed_id[0] = 0;
+	/* (the server's withdrawn once told: tag_publish_tick) */
+	return port_tag_profiles_published_set(profile, "", sent) != 0;
 }
 
 void tag_publish_boost_text(

@@ -8,9 +8,9 @@ fingerprint, its settings and edits), never its tags.
 
 - A profile of the player's own (made here, or a copy: never a downloaded
   one, nor an OLD FORMAT one's copy) is published PUBLIC (on its owner's
-  creator profile), UNLISTED (given by its id) or PRIVATE (its owner's), as
-  its PUBLISH row says, and sent again each time its revision changes;
-  OFF withdraws it.
+  creator profile) or UNLISTED (given by its id) by its PUBLISH button's
+  list; its changes since are sent only when the player asks (UPDATE
+  CHANGES), and TAKE DOWN withdraws it.
 - A downloaded profile is boosted (its BOOST row): shown on this player's
   creator profile, its owner named.
 - The downloaded profiles' newer revisions are asked for at the main menu
@@ -33,12 +33,18 @@ fingerprint, its settings and edits), never its tags.
 void tag_publish_tick(void);
 
 /* (the Tag Injector's menus) whether a profile can be published (the
-player's own, not unreliable), and its PUBLISH row's state; the next or
-last of OFF, PUBLIC, UNLISTED and PRIVATE. Its BOOST row's (a downloaded
-one's), and its turning on or off. FALSE when it cannot be */
+player's own, not unreliable); whether it is, and UNLISTED; whether it
+changed since the revision the server has (UPDATE CHANGES), and whether it
+is being sent (or taken down). Sent (PUBLISH, UPDATE CHANGES, a new
+listing: FALSE when it cannot be), or taken down. Its BOOST row's (a
+downloaded one's), and its turning on or off. FALSE when it cannot be */
 boolean tag_publish_allowed(long profile);
-void tag_publish_state_text(long profile, char *text, short size);
-boolean tag_publish_step(long profile, short step);
+boolean tag_publish_published(long profile);
+boolean tag_publish_unlisted(long profile);
+boolean tag_publish_changes(long profile);
+boolean tag_publish_sending(long profile);
+boolean tag_publish_send(long profile, boolean unlisted);
+boolean tag_publish_withdraw(long profile);
 void tag_publish_boost_text(long profile, char *text, short size);
 boolean tag_publish_boost_toggle(long profile);
 

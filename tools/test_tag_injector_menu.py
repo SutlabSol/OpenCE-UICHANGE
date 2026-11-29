@@ -36,7 +36,8 @@ def test_the_screen_runs_the_tag_injector_functions():
     names = set(re.findall(r'run="(port tags [^"]+)"', screen))
     inputs = set(re.findall(r'input="(port tags [^"]+)"', screen))
     assert names == {"port tags init", "port tags close", "port tags choose", "port tags left", "port tags right",
-                     "port tags back", "port tags new profile", "port tags profile button"}
+                     "port tags back", "port tags new profile", "port tags profile button",
+                     "port tags publish button", "port tags firing range"}
     assert inputs == {"port tags update"}
     for name in names | inputs:
         assert f'"{name}"' in tags, name
@@ -186,13 +187,14 @@ def test_a_stock_weapon_keeps_its_edits_alone():
 def test_the_button_bar_is_the_list_s():
     """The button bar's buttons, which menu_functions.c words and shows by the
     list shown (tags_buttons): none in the first list, NEW PROFILE in TAG
-    PROFILES, DUPLICATE PROFILE and DELETE PROFILE in a profile's lists, NEW
-    PROFILE and VIEW <name> PROFILE in MAPS' lists, B from the profile it shows
-    going back there."""
+    PROFILES, DUPLICATE, DELETE, PUBLISH and FIRING RANGE in a profile's lists,
+    DELETE PROFILE in a multiplayer or campaign profile's, NEW PROFILE and VIEW
+    <name> PROFILE in MAPS' lists, B from the profile it shows going back
+    there."""
     screen = "\n".join(port_settings.settings_files()[SCREEN])
     functions = (ROOT / "port/linux/game/menu_functions.c").read_text()
     profiles = (ROOT / "port/linux/src/port_tag_profiles.c").read_text()
-    for name in ("button_new", "button_profile"):
+    for name in ("button_new", "button_profile", "button_delete", "button_publish", "button_range"):
         assert f'name="{port_settings.TAG_INJECTOR}/{name}"' in screen
         assert f'"{name}"' in functions
     buttons = functions[functions.index("static short tags_buttons(void)"):]
@@ -203,7 +205,8 @@ def test_the_button_bar_is_the_list_s():
     assert "default:\n\t\treturn _tags_buttons_maps;" in buttons
     update = functions[functions.index("static void tags_buttons_update(struct widget_instance *list)"):]
     update = update[:update.index("\n}\n")]
-    for words in ('L"DUPLICATE PROFILE"', 'L"NEW PROFILE"', 'L"DELETE PROFILE"', '"VIEW %.14s%s PROFILE"'):
+    for words in ('L"DUPLICATE"', 'L"NEW PROFILE"', 'L"DELETE PROFILE"', 'L"DELETE"', 'L"FIRING RANGE"',
+                  '"VIEW %.14s%s PROFILE"'):
         assert words in update, words
     assert "port_tag_profiles_duplicate(original, name)" in functions
     assert "long port_tag_profiles_duplicate(long profile, const char *name)" in profiles

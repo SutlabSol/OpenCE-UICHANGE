@@ -4443,6 +4443,14 @@ static void player_examine_nearby_item(
 	{
 		return;
 	}
+	/* port: nothing picked up while a tag profile's pictures are taken in the
+	firing range (port/linux/game/profile_pictures.c) */
+	{
+		extern boolean profile_pictures_session_active(void);
+
+		if (profile_pictures_session_active())
+			return;
+	}
 
 	{
 		short inventory_index;
