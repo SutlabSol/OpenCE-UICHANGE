@@ -6,6 +6,7 @@
 
 #include "social.h"
 #include "social_chat.h"
+#include "tag_rebuild.h"
 #include "tag_publish.h"
 #include "../src/community_net.h"
 #include "../src/server_json.h"
@@ -42,6 +43,7 @@ int port_tag_profiles_published_set(long profile, char const *visibility, long r
 int port_tag_profiles_boosted(long profile);
 int port_tag_profiles_boosted_set(long profile, int boosted);
 long port_tag_profiles_update_revision(long profile);
+int port_tag_profiles_revision_raise(long profile, long revision);
 int port_tag_profiles_update_revision_set(long profile, long revision);
 void platform_log(char const *format, ...);
 unsigned long system_milliseconds(void);
@@ -71,6 +73,8 @@ enum
 	_ask_revisions,
 	_ask_player,
 	_ask_downloaded,
+	/* (the server's revision of the player's own, which refused an older one) */
+	_ask_raise,
 };
 
 /* the PUBLISH row's values, in its order ("": OFF) */
@@ -94,6 +98,10 @@ static struct
 	boolean boost_on;
 	unsigned long failed_at;
 	char failed_id[40];
+	/* the player's own the server refused as older (another install of
+	theirs sent a newer revision): its revision asked for, this one's raised
+	past it and sent again (the last sent is the one kept) */
+	char raise_id[40];
 	unsigned long revisions_at;
 	boolean revisions_asked;
 	/* the boosts to send (an id, on or off) */
@@ -253,6 +261,24 @@ static void publish_next(
 	long profile;
 	struct server_json json;
 
+	/* (the server's revision of one refused as older) */
+	if (publish.raise_id[0])
+	{
+		server_json_begin(&json);
+		server_json_object_begin(&json, NULL);
+		server_json_array_begin(&json, "ids");
+		server_json_string(&json, NULL, publish.raise_id);
+		server_json_array_end(&json);
+		server_json_object_end(&json);
+		publish.ticket = social_send("/tag-profiles/revisions", server_json_text(&json));
+		server_json_free(&json);
+		if (!publish.ticket)
+			return;
+		publish.asking = _ask_raise;
+		snprintf(publish.id, sizeof(publish.id), "%s", publish.raise_id);
+		publish.raise_id[0] = 0;
+		return;
+	}
 	/* (a profile published whose revision the server has not; or withdrawn) */
 	for (profile = 0; profile < port_tag_profiles_count(); profile++)
 	{
@@ -261,6 +287,10 @@ static void publish_next(
 		char const *id = port_tag_profiles_id(profile);
 
 		if (!id[0] || port_tag_profiles_downloaded(profile))
+			continue;
+		/* (being made again from its maps: not sent while its tags come) */
+		if (!strcmp(tag_rebuild_id(), id) && (tag_rebuild_state() == _tag_rebuild_downloading ||
+			tag_rebuild_state() == _tag_rebuild_extracting))
 			continue;
 		if (!strcmp(publish.failed_id, id) && now - publish.failed_at < PUBLISH_RETRY_MILLISECONDS)
 			continue;
@@ -394,6 +424,13 @@ static void publish_answered(
 			platform_log("tag publish: %s published (%s, revision %ld)", port_tag_profiles_name(profile),
 				publish.visibility, publish.revision);
 		}
+		else if (result == _community_net_answered && status == 409 && strstr(publish.answer, "older_revision") &&
+			profile != NONE)
+		{
+			platform_log("tag publish: the server has a newer revision of %s than %ld: raised past it and sent again",
+				port_tag_profiles_name(profile), publish.revision);
+			snprintf(publish.raise_id, sizeof(publish.raise_id), "%s", publish.id);
+		}
 		else if (result == _community_net_answered && (status == 403 || status == 422) && profile != NONE)
 		{
 			/* (another's id, or what the server does not take: not sent again) */
@@ -436,6 +473,31 @@ static void publish_answered(
 		else if (answered && publish.player_had[0])
 			publish.player_had[0] = 0;
 		break;
+	case _ask_raise:
+	{
+		boolean raised = FALSE;
+
+		data = answered ? answer_data(&document) : -1;
+		if (data >= 0 && profile != NONE)
+		{
+			int entry = server_json_member(&document, server_json_member(&document, data, "revisions"), publish.id);
+			double revision = 0;
+
+			raised = entry >= 0 && server_json_get_number(&document, server_json_member(&document, entry, "revision"),
+				&revision) && port_tag_profiles_revision_raise(profile, (long)revision + 1);
+			if (raised)
+				platform_log("tag publish: %s is revision %ld now", port_tag_profiles_name(profile), (long)revision + 1);
+		}
+		/* (not raised: not sent again for a while, nor asked again at once) */
+		if (!raised)
+		{
+			snprintf(publish.failed_id, sizeof(publish.failed_id), "%s", publish.id);
+			publish.failed_at = system_milliseconds();
+		}
+		if (data >= 0)
+			server_json_document_free(&document);
+		break;
+	}
 	case _ask_revisions:
 		data = answered ? answer_data(&document) : -1;
 		if (data >= 0)

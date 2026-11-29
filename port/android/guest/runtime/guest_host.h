@@ -191,6 +191,11 @@ void host_android_import_maps(const char *folder);
 picks ("other"): the app asks, then starts the game again to move them
 (HaloActivity.moveGameFiles) */
 void host_android_move_game_files(const char *where);
+/* the custom maps folder (game.custom_maps.path): if the app may not read
+and write it (all files access not given: the app moved to another package,
+or it was taken back), the player is asked for it again
+(HaloActivity.checkCustomMapsFolder); returns at once */
+void host_android_custom_maps_access(const char *folder);
 
 /* ---------- the on-screen touch controls (host_touch.c, android_imports.list) */
 

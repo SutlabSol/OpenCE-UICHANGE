@@ -1070,7 +1070,10 @@ public class HaloActivity extends SDLActivity {
             return;
         }
         if (request == MAPS_FOLDER_ACCESS) {
-            mapsFolderAccessAnswered();
+            if (customMapsAccessRecheck)
+                customMapsAccessAnswered();
+            else
+                mapsFolderAccessAnswered();
             return;
         }
         if (request == IMPORT_REPLAYS) {
@@ -1295,7 +1298,60 @@ public class HaloActivity extends SDLActivity {
             super.onRequestPermissionsResult(request, permissions, results);
             return;
         }
+        if (customMapsAccessRecheck) {
+            customMapsAccessAnswered();
+            return;
+        }
         mapsFolderAccessAnswered();
+    }
+
+    /** the custom maps folder's access asked for again at start (checkCustomMapsFolder), not a folder's pick */
+    private boolean customMapsAccessRecheck;
+    /** checkCustomMapsFolder's question asked once a run */
+    private boolean customMapsAccessAsked;
+
+    /**
+     * the custom maps folder (game.custom_maps.path) the game reads: if the app may not read and write it (all files
+     * access not given: after the app moved to its new package, or taken back in Android's settings), the player is
+     * asked for it again, once a run, so the maps already in it (and Custom Edition's bitmaps.map, sounds.map and
+     * loc.map) are seen and downloads can be named there. Called through JNI by name and signature (host_main.c's
+     * host_android_custom_maps_access, "checkCustomMapsFolder", "(Ljava/lang/String;)V"), on the game's thread, so
+     * it must not be renamed, retyped or removed as unused
+     */
+    public void checkCustomMapsFolder(String path) {
+        runOnUiThread(() -> {
+            if (customMapsAccessAsked || path == null || path.isEmpty() || mapsFolderAccessible(path)
+                || isFinishing() || isDestroyed())
+                return;
+            customMapsAccessAsked = true;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                new AlertDialog.Builder(this)
+                    .setTitle("Custom maps folder")
+                    .setMessage("The custom maps folder is " + path + ", and the game is not allowed to read it: "
+                        + "it can't see the maps in it (nor Custom Edition's bitmaps.map, sounds.map and loc.map), "
+                        + "and maps it downloads can't be opened. Turn on \"Allow access to manage all files\" on "
+                        + "the next page, then come back.")
+                    .setNegativeButton("Not now", null)
+                    .setPositiveButton("Continue", (dialog, which) -> {
+                        customMapsAccessRecheck = true;
+                        requestAllFilesAccess();
+                    })
+                    .show();
+            } else {
+                customMapsAccessRecheck = true;
+                requestPermissions(new String[] { Manifest.permission.WRITE_EXTERNAL_STORAGE }, MAPS_FOLDER_ACCESS);
+            }
+        });
+    }
+
+    /** checkCustomMapsFolder's access, once Android has answered */
+    private void customMapsAccessAnswered() {
+        customMapsAccessRecheck = false;
+        Toast.makeText(this, Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+            || Build.VERSION.SDK_INT < Build.VERSION_CODES.R
+            && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            ? "The custom maps folder can be read again." : "The game still can't read the custom maps folder.",
+            Toast.LENGTH_LONG).show();
     }
 
     /** the folder chosen, once its access is asked for: taken if the game can read it */

@@ -1110,29 +1110,21 @@ static int download_progress(int joining, unsigned long long written)
 	return stop;
 }
 
-/* (thread) the map downloaded into custom_maps/<file_name>: 1, else 0 and
-why */
-static int download(struct map const *map, char const *custom_maps, char const *file_name, int joining, char *error,
-	int error_size)
+/* (thread) the archive asked for the map's bytes from offset on (a Range
+when not 0, the download going on after a cut): 1 with the socket and the
+first of the body in buffer (have bytes), else 0 and why */
+static int download_open(struct map const *map, unsigned long long offset, int *socket_out, char *buffer, size_t block,
+	size_t *have_out, char *error, int error_size)
 {
-	enum { BLOCK = 64 * 1024 };
-	char request[1024], path[PATH_SIZE], part[PATH_SIZE + 8];
-	char *buffer = malloc(BLOCK + 1);
+	char request[1024];
 	char const *at;
-	size_t have = 0, i, used;
 	char *end = NULL;
-	unsigned long long written = 0;
-	crypto_blake2b_ctx hash;
-	uint8_t digest[32];
-	FILE *file = NULL;
-	int socket = -1, good = 0, status;
+	size_t have = 0, i, used;
+	int socket, status;
 	long long length = -1;
 
-	if (!buffer)
-	{
-		snprintf(error, (size_t)error_size, "out of memory");
-		return 0;
-	}
+	*socket_out = -1;
+	*have_out = 0;
 	used = (size_t)snprintf(request, sizeof(request), "GET " MAPS_PATH);
 	for (at = map->name; *at && used + 4 < sizeof(request); at++)
 	{
@@ -1144,47 +1136,36 @@ static int download(struct map const *map, char const *custom_maps, char const *
 		else
 			used += (size_t)snprintf(request + used, sizeof(request) - used, "%%%02X", c);
 	}
-	snprintf(request + used, sizeof(request) - used, " HTTP/1.1\r\nHost: " MAPS_HOST "\r\nUser-Agent: " USER_AGENT
-		"\r\nAccept: */*\r\nConnection: close\r\n\r\n");
-	path_join(path, sizeof(path), custom_maps, file_name);
-	snprintf(part, sizeof(part), "%s.part", path);
-	/* (never over a map there, before a byte is fetched as after) */
-	{
-		FILE *there = fopen(path, "rb");
-
-		if (there)
-		{
-			fclose(there);
-			snprintf(error, (size_t)error_size, "a file named %s is in custom_maps", file_name);
-			free(buffer);
-			return 0;
-		}
-	}
+	used += (size_t)snprintf(request + used, sizeof(request) - used, " HTTP/1.1\r\nHost: " MAPS_HOST "\r\nUser-Agent: "
+		USER_AGENT "\r\nAccept: */*\r\n");
+	if (offset)
+		used += (size_t)snprintf(request + used, sizeof(request) - used, "Range: bytes=%llu-\r\n", offset);
+	snprintf(request + used, sizeof(request) - used, "Connection: close\r\n\r\n");
 	socket = steam_tcp_connect(MAPS_HOST, 80, 10000);
 	if (socket < 0)
 	{
 		snprintf(error, (size_t)error_size, "the archive (" MAPS_HOST ") could not be reached");
-		goto done;
+		return 0;
 	}
 	if (!send_all(socket, request, strlen(request)))
 	{
 		snprintf(error, (size_t)error_size, "the archive took no request");
-		goto done;
+		goto fail;
 	}
 	while (!end)
 	{
 		int got;
 
-		if (have >= BLOCK)
+		if (have >= block)
 		{
 			snprintf(error, (size_t)error_size, "the archive's answer is not HTTP");
-			goto done;
+			goto fail;
 		}
-		got = receive(socket, buffer + have, BLOCK - have);
+		got = receive(socket, buffer + have, block - have);
 		if (got <= 0)
 		{
 			snprintf(error, (size_t)error_size, "the archive closed the connection");
-			goto done;
+			goto fail;
 		}
 		have += (size_t)got;
 		buffer[have] = 0;
@@ -1202,17 +1183,64 @@ static int download(struct map const *map, char const *custom_maps, char const *
 		if (i == sizeof(name) - 1)
 			length = strtoll(at + i, NULL, 10);
 	}
-	if (status != 200)
+	if (status != (offset ? 206 : 200))
 	{
-		snprintf(error, (size_t)error_size, status == 404 ? "the archive does not have it" : "the archive answered %d",
-			status);
-		goto done;
+		snprintf(error, (size_t)error_size, status == 404 ? "the archive does not have it" :
+			offset && status == 200 ? "the archive could not go on with the download" : "the archive answered %d", status);
+		goto fail;
 	}
-	if (length >= 0 && (unsigned long long)length != map->size)
+	if (length >= 0 && (unsigned long long)length != map->size - offset)
 	{
 		snprintf(error, (size_t)error_size, "the archive's file is not the list's size");
-		goto done;
+		goto fail;
 	}
+	have -= (size_t)(end + 4 - buffer);
+	memmove(buffer, end + 4, have);
+	*socket_out = socket;
+	*have_out = have;
+	return 1;
+fail:
+	posix_socket_close(socket);
+	return 0;
+}
+
+/* (thread) the map downloaded into custom_maps/<file_name>: 1, else 0 and
+why. A connection cut (the archive's, or the phone's network) is gone on
+from where it was, a few times: no byte fetched twice */
+static int download(struct map const *map, char const *custom_maps, char const *file_name, int joining, char *error,
+	int error_size)
+{
+	enum { BLOCK = 64 * 1024, RESUMES = 8 };
+	char path[PATH_SIZE], part[PATH_SIZE + 8];
+	char *buffer = malloc(BLOCK + 1);
+	size_t have = 0;
+	unsigned long long written = 0;
+	crypto_blake2b_ctx hash;
+	uint8_t digest[32];
+	FILE *file = NULL;
+	int socket = -1, good = 0, resumes = 0;
+
+	if (!buffer)
+	{
+		snprintf(error, (size_t)error_size, "out of memory");
+		return 0;
+	}
+	path_join(path, sizeof(path), custom_maps, file_name);
+	snprintf(part, sizeof(part), "%s.part", path);
+	/* (never over a map there, before a byte is fetched as after) */
+	{
+		FILE *there = fopen(path, "rb");
+
+		if (there)
+		{
+			fclose(there);
+			snprintf(error, (size_t)error_size, "a file named %s is in custom_maps", file_name);
+			free(buffer);
+			return 0;
+		}
+	}
+	if (!download_open(map, 0, &socket, buffer, BLOCK, &have, error, error_size))
+		goto done;
 	file = fopen(part, "wb");
 	if (!file)
 	{
@@ -1220,8 +1248,6 @@ static int download(struct map const *map, char const *custom_maps, char const *
 		goto done;
 	}
 	crypto_blake2b_init(&hash, 32);
-	have -= (size_t)(end + 4 - buffer);
-	memmove(buffer, end + 4, have);
 	for (;;)
 	{
 		if (have)
@@ -1252,8 +1278,39 @@ static int download(struct map const *map, char const *custom_maps, char const *
 
 			if (got <= 0)
 			{
-				snprintf(error, (size_t)error_size, "the download was cut short");
-				goto done;
+				/* (gone on from the bytes had, on a new connection) */
+				posix_socket_close(socket);
+				socket = -1;
+				while (socket < 0)
+				{
+					if (++resumes > RESUMES)
+					{
+						snprintf(error, (size_t)error_size, "the download was cut short %d times", RESUMES);
+						goto done;
+					}
+					platform_log("map archive: %s: cut short at %llu of %llu bytes, going on (%d)", map->name, written,
+						map->size, resumes);
+					if (download_progress(joining, written))
+					{
+						snprintf(error, (size_t)error_size, "cancelled");
+						goto done;
+					}
+					if (resumes > 1)
+					{
+						/* (a moment's wait, longer each time) */
+						struct timespec wait = { resumes, 0 };
+
+						nanosleep(&wait, NULL);
+					}
+					if (!download_open(map, written, &socket, buffer, BLOCK, &have, error, error_size))
+					{
+						platform_log("map archive: %s: %s", map->name, error);
+						/* (a refused Range is not tried again) */
+						if (!strcmp(error, "the archive could not go on with the download"))
+							goto done;
+					}
+				}
+				continue;
 			}
 			have = (size_t)got;
 		}

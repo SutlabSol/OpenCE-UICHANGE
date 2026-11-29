@@ -726,6 +726,13 @@ void host_android_move_game_files(const char *where)
 	host_android_folder_call("moveGameFiles", where);
 }
 
+/* asks the activity to ask for the access the custom maps folder needs,
+if the app has not got it (HaloActivity.checkCustomMapsFolder) */
+void host_android_custom_maps_access(const char *folder)
+{
+	host_android_folder_call("checkCustomMapsFolder", folder);
+}
+
 /* the settings of [debug] that this file reads, from config.toml */
 struct host_settings
 {

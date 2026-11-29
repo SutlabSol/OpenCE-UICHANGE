@@ -3485,6 +3485,14 @@ int port_tag_profiles_update_revision_set(long profile, long revision)
 	return profile_meta_write(profile);
 }
 
+int port_tag_profiles_revision_raise(long profile, long revision)
+{
+	if (!profile_meta(profile) || port_tag_profiles.profiles[profile].meta.revision >= revision)
+		return 0;
+	port_tag_profiles.profiles[profile].meta.revision = revision;
+	return profile_meta_write(profile);
+}
+
 const char *port_tag_profiles_tag_source_more(long profile, long tag, const char **map_hash, const char **workshop)
 {
 	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
@@ -3503,7 +3511,7 @@ const char *port_tag_profiles_owner_id(void)
 	return port_tag_profiles.owner;
 }
 
-int port_tag_profiles_identity_adopt(long profile, const char *id, long revision)
+int port_tag_profiles_identity_adopt(long profile, const char *id, long revision, const char *published)
 {
 	struct port_tag_meta *meta;
 	long index;
@@ -3518,8 +3526,10 @@ int port_tag_profiles_identity_adopt(long profile, const char *id, long revision
 	meta = &port_tag_profiles.profiles[profile].meta;
 	text_copy(meta->id, sizeof(meta->id), id);
 	meta->revision = revision > 0 ? revision : 1;
-	/* (published already, at that revision: it is the server's) */
-	text_copy(meta->published, sizeof(meta->published), "public");
-	meta->published_revision = meta->revision;
+	/* (published already, at that revision: it is the server's. Or, made
+	here without some of its tags (published ""), not published from here:
+	never sent over the server's whole one, nor withdrawn) */
+	text_copy(meta->published, sizeof(meta->published), published ? published : "");
+	meta->published_revision = published && published[0] ? meta->revision : 0;
 	return profile_meta_write(profile);
 }

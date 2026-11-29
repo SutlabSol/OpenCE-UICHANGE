@@ -48,7 +48,8 @@ int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsi
 int port_tag_profiles_tag_is_stock(long profile, long tag);
 int port_tag_profiles_delete(long profile);
 char const *port_tag_profiles_owner_id(void);
-int port_tag_profiles_identity_adopt(long profile, char const *id, long revision);
+int port_tag_profiles_identity_adopt(long profile, char const *id, long revision, char const *published);
+int port_tag_profiles_downloaded(long profile);
 int port_tag_profiles_downloaded_identity(long profile, char const *id, char const *owner, char const *const *authors,
 	int author_count, long revision, int unreliable, char const *share);
 void port_tag_profiles_downloaded_writes(int allowed);
@@ -867,9 +868,10 @@ static boolean target_make(
 		target = rebuild_target();
 		if (target == NONE)
 			return FALSE;
-		/* (its tags the owner's has not, taken out) */
+		/* (its tags the owner's has not, taken out: of a downloaded one only.
+		The player's own keeps the tags they added since) */
 		port_tag_profiles_downloaded_writes(1);
-		for (tag = port_tag_profiles_tag_count(target) - 1; tag >= 0; tag--)
+		for (tag = port_tag_profiles_downloaded(target) ? port_tag_profiles_tag_count(target) - 1 : -1; tag >= 0; tag--)
 		{
 			boolean kept = FALSE;
 
@@ -1014,8 +1016,17 @@ static void finish(
 	{
 		for (author = 0; author < job->author_count; author++)
 			authors[author] = job->authors[author];
+		/* (the player's own, made again here: its tags' changes scanned
+		first, so the revision they would add is not one more than the
+		server's, sent over it; and published only when whole: a copy
+		without some of its tags is never sent over the server's) */
 		if (port_tag_profiles_owner_id()[0] && !strcmp(job->owner, port_tag_profiles_owner_id()))
-			port_tag_profiles_identity_adopt(target, job->id, job->revision);
+		{
+			port_tag_profiles_scan();
+			target = rebuild_target();
+			if (target != NONE)
+				port_tag_profiles_identity_adopt(target, job->id, job->revision, made < job->tag_count ? "" : "public");
+		}
 		else
 			port_tag_profiles_downloaded_identity(target, job->id, job->owner, authors, job->author_count, job->revision, 0,
 				"");

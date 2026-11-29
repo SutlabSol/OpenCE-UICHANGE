@@ -30,3 +30,5 @@ host_android_import_vk_drivers
 host_android_import_maps
 # Settings > Gameplay > GAME FILES (port/android/host/host_main.c; menu_functions.c)
 host_android_move_game_files
+# the custom maps folder's storage access asked for again at start (host_main.c; xbox_files.c)
+host_android_custom_maps_access

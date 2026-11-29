@@ -277,6 +277,10 @@ int port_tag_profiles_boosted(long profile);
 int port_tag_profiles_boosted_set(long profile, int boosted);
 long port_tag_profiles_update_revision(long profile);
 int port_tag_profiles_update_revision_set(long profile, long revision);
+/* (tag_publish.c) the player's own's revision raised to revision (the
+server has a newer one of it, sent from another install: this one's is
+sent over it); 0 when it was that or more already */
+int port_tag_profiles_revision_raise(long profile, long revision);
 const char *port_tag_profiles_tag_source_more(long profile, long tag, const char **map_hash, const char **workshop);
 
 /* (tag_rebuild.c) this install's account's public id ("" until known); and
@@ -284,6 +288,6 @@ a profile of the player's own made again from its published instructions
 given back their id and revision, as published (0 when another profile
 here has that id) */
 const char *port_tag_profiles_owner_id(void);
-int port_tag_profiles_identity_adopt(long profile, const char *id, long revision);
+int port_tag_profiles_identity_adopt(long profile, const char *id, long revision, const char *published);
 
 #endif

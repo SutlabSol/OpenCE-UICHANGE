@@ -417,8 +417,10 @@ struct social_card_details
 	question again when signed in, else said it cannot be downloaded) */
 	boolean steam_returned;
 	boolean steam_declined;
-	/* (its plan read at least once) */
+	/* (its plan read at least once; asked for again once, not read before
+	its job was let go) */
 	boolean had;
+	boolean asked_again;
 	short slot;
 	char id[40];
 	char name[64];
@@ -3167,8 +3169,8 @@ enum
 	_card_local_current,
 	/* (a downloaded one of an older revision: an update, into it) */
 	_card_local_older,
-	/* (a downloaded one made without some of its tags: their maps were not
-	to be had. Made again, into it) */
+	/* (a downloaded one, or the player's own, made without some of its tags:
+	their maps were not to be had. Made again, into it) */
 	_card_local_incomplete,
 };
 
@@ -3183,9 +3185,12 @@ static short card_details_local(
 	{
 		if (strcmp(port_tag_profiles_id(profile), details->id))
 			continue;
-		if (!port_tag_profiles_downloaded(profile))
-			return _card_local_own;
 		*into = profile;
+		/* (the player's own, here without some of its tags: a rebuild that
+		could not have some maps. Made again, into it) */
+		if (!port_tag_profiles_downloaded(profile))
+			return details->had && port_tag_profiles_tag_count(profile) < details->tag_count ? _card_local_incomplete :
+				_card_local_own;
 		if (port_tag_profiles_revision(profile) < details->revision)
 			return _card_local_older;
 		return details->had && port_tag_profiles_tag_count(profile) < details->tag_count ? _card_local_incomplete :
@@ -3348,6 +3353,15 @@ static void card_details_update(
 		{
 			tag_rebuild_status(details->status, sizeof(details->status));
 			details->started = FALSE;
+		}
+		/* (its plan never read here: made while the checklist covered the
+		card, which is not drawn then, and let go once done. Asked for again,
+		once, else its details stay empty) */
+		else if (!details->had && !details->started && !details->busy && !details->asked_again &&
+			!card_rebuild_working())
+		{
+			details->asked_again = TRUE;
+			card_details_plan();
 		}
 		return;
 	}
@@ -3555,8 +3569,9 @@ static real card_details_layout(
 		card_color(&color, 0.6f, 0.66f, 0.75f);
 		campaign_score_panel_text(panel, text, NULL, left, right, y + row, 1.0f, _campaign_score_text_left, &color);
 		if (local == _card_local_incomplete)
-			snprintf(text, sizeof(text), "DOWNLOADED WITHOUT SOME OF ITS TAGS (%ld OF %d)",
-				port_tag_profiles_tag_count(into), details->tag_count);
+			snprintf(text, sizeof(text), "%s WITHOUT SOME OF ITS TAGS (%ld OF %d)",
+				port_tag_profiles_downloaded(into) ? "DOWNLOADED" : "YOURS, HERE", port_tag_profiles_tag_count(into),
+				details->tag_count);
 		else
 			snprintf(text, sizeof(text), "%s", local == _card_local_own ? "YOURS: TAG PROFILES HAS IT" :
 				local == _card_local_current ? "DOWNLOADED" : local == _card_local_older ?

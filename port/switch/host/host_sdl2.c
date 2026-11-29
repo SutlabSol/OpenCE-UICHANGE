@@ -1533,6 +1533,11 @@ void host_android_import_maps(const char *folder)
 	(void)folder;
 }
 
+void host_android_custom_maps_access(const char *folder)
+{
+	(void)folder;
+}
+
 /* (Settings > Gameplay > GAME FILES is Android's alone) */
 void host_android_move_game_files(const char *where)
 {

@@ -299,6 +299,11 @@ game.custom_maps.path or game.mcc.path moves them (the path's first name,
 which is matched whatever its case): the folder, else NULL. Read again once a
 setting is written (Android's Settings > Gameplay > CUSTOM MAPS FOLDER
 changes game.custom_maps.path while the game runs) */
+#if defined(HALO_ANDROID) && !defined(HALO_SWITCH)
+/* port/android/guest/runtime/guest_host.h */
+void host_android_custom_maps_access(const char *folder);
+#endif
+
 static const char *moved_folder(const char *name)
 {
 	static char maps[MAX_PATH], custom_maps[MAX_PATH], mcc_maps[MAX_PATH];
@@ -313,6 +318,14 @@ static const char *moved_folder(const char *name)
 		read_changes = config_changes();
 		configured_folder("game.maps.path", maps, sizeof(maps));
 		configured_folder("game.custom_maps.path", custom_maps, sizeof(custom_maps));
+#if defined(HALO_ANDROID) && !defined(HALO_SWITCH)
+		/* (a folder outside the app's needs all files access: asked for
+		again when the app has lost it, as after its move to a new package,
+		else the maps already there are not seen, and Custom Edition's
+		resource maps with them) */
+		if (custom_maps[0])
+			host_android_custom_maps_access(custom_maps);
+#endif
 		configured_folder("game.mcc.path", mcc, sizeof(mcc));
 		mcc_maps[0] = 0;
 		if (mcc[0])
