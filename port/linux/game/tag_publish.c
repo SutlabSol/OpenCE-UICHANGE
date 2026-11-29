@@ -385,7 +385,7 @@ static boolean rules_fingerprint(
 		return FALSE;
 	for (at = text; *at; at++)
 		hash = (hash ^ (unsigned char)*at) * 1099511628211ULL;
-	free(text);
+	port_tag_rules_text_free(text);
 	snprintf(digits, size, "%016llx", hash);
 	return TRUE;
 }
@@ -473,7 +473,7 @@ static boolean rules_next(
 	if (!text || !rules_fingerprint(campaign, rules, publish.rules_sent, sizeof(publish.rules_sent)))
 	{
 		if (text)
-			free(text);
+			port_tag_rules_text_free(text);
 		rules_dequeue();
 		return TRUE;
 	}
@@ -484,7 +484,7 @@ static boolean rules_next(
 	server_json_string(&json, "name", campaign ? port_tag_campaign_profiles_name(rules) : port_tag_mp_profiles_name(rules));
 	server_json_string(&json, "text", text);
 	server_json_object_end(&json);
-	free(text);
+	port_tag_rules_text_free(text);
 	snprintf(path, sizeof(path), "/tag-rules/%s", publish.rules[0].id);
 	publish.ticket = json.failed ? 0 : social_send(path, server_json_text(&json));
 	server_json_free(&json);

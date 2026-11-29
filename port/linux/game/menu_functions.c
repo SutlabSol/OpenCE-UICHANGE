@@ -3791,6 +3791,7 @@ long port_tag_campaign_profiles_create(char const *name, char const *profile);
 int port_tag_campaign_profiles_delete(long profile);
 int port_tag_campaign_profiles_rename(long profile, char const *name);
 char const *port_tag_campaign_profiles_option(long profile, char const *key);
+long port_tag_rules_duplicate(int campaign, long profile, char const *name);
 int port_tag_campaign_profiles_set_option(long profile, char const *key, char const *value);
 long port_tag_campaign_profiles_list_count(long profile, char const *section, char const *key);
 int port_tag_campaign_profiles_list_has(long profile, char const *section, char const *key, char const *path);
@@ -8000,20 +8001,32 @@ enum
 	_tags_list_pictures,
 	/* a profile's PUBLISH (or UPDATE, or BOOST) button's list: tag_publish.c */
 	_tags_list_publish,
+	/* LOCAL PROFILES' and DOWNLOADED PROFILES' lists (tags_screen.downloaded):
+	TAG PROFILES, CAMPAIGN PROFILES, MULTIPLAYER PROFILES and (local) ADD TAGS
+	TO PROFILE */
+	_tags_list_section,
 	NUMBER_OF_TAGS_LISTS
 };
 
-/* the first list's rows, and MAPS' */
+/* the first list's rows: TAG INJECTION, LOCAL PROFILES and DOWNLOADED
+PROFILES (each a list of their kinds: _tags_list_section) */
 enum
 {
 	_tags_top_injection,
-	_tags_top_profiles,
-	/* (DOWNLOADED PROFILES: TAG PROFILES' list of the downloaded ones) */
+	_tags_top_local,
 	_tags_top_downloaded,
-	_tags_top_campaign,
-	_tags_top_multiplayer,
-	_tags_top_maps,
 	NUMBER_OF_TAGS_TOP_ROWS
+};
+
+/* a section's rows: the local ones' or the downloaded ones' tag, campaign
+and multiplayer profiles, and (local) ADD TAGS TO PROFILE, the maps' */
+enum
+{
+	_tags_section_profiles,
+	_tags_section_campaign,
+	_tags_section_multiplayer,
+	_tags_section_maps,
+	NUMBER_OF_TAGS_SECTION_ROWS
 };
 
 /* the rows of a profile's PUBLISH button's list (tag_publish.c), as it has
@@ -8097,7 +8110,9 @@ enum
 	_tags_naming_mp_name,
 	/* a new campaign profile's, and the one shown's */
 	_tags_naming_campaign_profile,
-	_tags_naming_campaign_name
+	_tags_naming_campaign_name,
+	/* (a copy of the multiplayer or campaign profile shown: DUPLICATE, MAKE A COPY) */
+	_tags_naming_rules_copy
 };
 
 /* a campaign profile's rows, and its WEAPONS' and ENEMIES' (tags_campaign_row_of:
@@ -8467,6 +8482,55 @@ static short tags_listed_place(long profile)
 		(port_tag_profiles_downloaded(profile) != 0) == (tags_screen.downloaded != 0) ? place : 0;
 }
 
+/* a multiplayer or campaign profile downloaded (its rules a creator's,
+published linked to its tag profile: tag_rebuild.c), not the player's own */
+static boolean tags_rules_downloaded(boolean campaign, long rules)
+{
+	return rules != NONE && (campaign ? port_tag_campaign_profiles_option(rules, "source") :
+		port_tag_mp_profiles_option(rules, "source"))[0] != 0;
+}
+
+/* MULTIPLAYER PROFILES' and CAMPAIGN PROFILES' rows: the local ones, or the
+downloaded ones (tags_screen.downloaded) */
+static short tags_rules_listed_count(boolean campaign)
+{
+	long count = campaign ? port_tag_campaign_profiles_count() : port_tag_mp_profiles_count();
+	long rules;
+	short listed = 0;
+
+	for (rules = 0; rules < count; rules++)
+		listed += tags_rules_downloaded(campaign, rules) == (tags_screen.downloaded != 0);
+	return listed;
+}
+
+static long tags_rules_listed(boolean campaign, short place)
+{
+	long count = campaign ? port_tag_campaign_profiles_count() : port_tag_mp_profiles_count();
+	long rules;
+	short seen = 0;
+
+	for (rules = 0; place >= 0 && rules < count; rules++)
+	{
+		if (tags_rules_downloaded(campaign, rules) != (tags_screen.downloaded != 0))
+			continue;
+		if (seen++ == place)
+			return rules;
+	}
+	return NONE;
+}
+
+static short tags_rules_listed_place(boolean campaign, long rules)
+{
+	long index;
+	short place = 0;
+
+	if (rules == NONE || tags_rules_downloaded(campaign, rules) != (tags_screen.downloaded != 0))
+		return 0;
+	for (index = 0; index < rules; index++)
+		place += tags_rules_downloaded(campaign, index) == (tags_screen.downloaded != 0);
+	return place;
+}
+
 /* (a downloaded profile's lists) refused: it stays as its owner made it */
 static boolean tags_read_only(void)
 {
@@ -8476,6 +8540,25 @@ static boolean tags_read_only(void)
 		return FALSE;
 	snprintf(text, sizeof(text), "%s is a downloaded profile: it stays as its owner made it. MAKE A COPY to change "
 		"a copy of it.", port_tag_profiles_name(tags_screen.profile));
+	tags_message(text);
+	ui_play_audio_feedback_sound(SOUND_ERROR);
+	return TRUE;
+}
+
+static long tags_rules_shown(boolean *campaign);
+
+/* (a downloaded multiplayer or campaign profile's settings) refused: it
+stays as its creator published it */
+static boolean tags_rules_read_only(void)
+{
+	char text[sizeof(tags_screen.message)];
+	boolean campaign;
+	long rules = tags_rules_shown(&campaign);
+
+	if (!tags_rules_downloaded(campaign, rules))
+		return FALSE;
+	snprintf(text, sizeof(text), "%s is a downloaded profile: it stays as its creator made it. MAKE A COPY to "
+		"change a copy of it.", campaign ? port_tag_campaign_profiles_name(rules) : port_tag_mp_profiles_name(rules));
 	tags_message(text);
 	ui_play_audio_feedback_sound(SOUND_ERROR);
 	return TRUE;
@@ -9563,6 +9646,8 @@ static short tags_count(void)
 	{
 	case _tags_list_top:
 		return NUMBER_OF_TAGS_TOP_ROWS;
+	case _tags_list_section:
+		return tags_screen.downloaded ? _tags_section_maps : NUMBER_OF_TAGS_SECTION_ROWS;
 	case _tags_list_profiles:
 		return (short)MIN(tags_listed_count(), 0x7FFF);
 	case _tags_list_profile_categories:
@@ -9596,7 +9681,7 @@ static short tags_count(void)
 	case _tags_list_categories:
 		return NUMBER_OF_TAG_INJECTOR_CATEGORIES;
 	case _tags_list_mp_profiles:
-		return (short)port_tag_mp_profiles_count();
+		return tags_rules_listed_count(FALSE);
 	case _tags_list_mp_profile:
 	{
 		short mp_rows[MAXIMUM_TAGS_MP_SETTING_ROWS];
@@ -9613,7 +9698,7 @@ static short tags_count(void)
 	case _tags_list_campaign_player:
 		return NUMBER_OF_TAGS_PLAYER_ROWS;
 	case _tags_list_campaign_profiles:
-		return (short)port_tag_campaign_profiles_count();
+		return tags_rules_listed_count(TRUE);
 	case _tags_list_campaign_profile:
 		return NUMBER_OF_TAGS_CAMPAIGN_ROWS;
 	case _tags_list_campaign_weapons:
@@ -9688,17 +9773,25 @@ static boolean tags_row_failed(short place)
 	switch (tags_screen.list)
 	{
 	case _tags_list_top:
-		if (place == _tags_top_downloaded && tags_updates_waiting())
-			return TRUE;
-		if (place != _tags_top_profiles && place != _tags_top_downloaded)
+	case _tags_list_section:
+	{
+		boolean downloaded = tags_screen.list == _tags_list_top ? place == _tags_top_downloaded : tags_screen.downloaded;
+
+		if (tags_screen.list == _tags_list_top ? place == _tags_top_injection : place != _tags_section_profiles)
 			return FALSE;
+		if (downloaded && tags_updates_waiting())
+			return TRUE;
 		for (profile = 0; profile < port_tag_profiles_count(); profile++)
 		{
-			if ((port_tag_profiles_downloaded(profile) != 0) == (place == _tags_top_downloaded) &&
-				tags_profile_failed(profile, 0))
+			if ((port_tag_profiles_downloaded(profile) != 0) == downloaded && tags_profile_failed(profile, 0))
 				return TRUE;
 		}
 		return FALSE;
+	}
+	case _tags_list_publish:
+		/* (a downloaded one's update: its REBUILD FROM MAPS, the road's end) */
+		return tags_publish_row(place) == _tags_publish_rebuild && tags_screen.profile != NONE &&
+			port_tag_profiles_update_revision(tags_screen.profile) != 0;
 	case _tags_list_profiles:
 		return tags_listed_profile(place) != NONE && (tags_profile_failed(tags_listed_profile(place), 0) ||
 			(port_tag_profiles_downloaded(tags_listed_profile(place)) &&
@@ -9807,30 +9900,38 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 			snprintf(name, name_size, "TAG INJECTION");
 			snprintf(state, state_size, "%s", config_boolean("game.tag_injection") ? "ON" : "OFF");
 		}
-		else if (place == _tags_top_profiles || place == _tags_top_downloaded)
-		{
-			long profile;
-			long count = 0;
-
-			for (profile = 0; profile < port_tag_profiles_count(); profile++)
-				count += (port_tag_profiles_downloaded(profile) != 0) == (place == _tags_top_downloaded);
-			snprintf(name, name_size, place == _tags_top_downloaded ? "DOWNLOADED PROFILES" : "TAG PROFILES");
-			snprintf(state, state_size, "%ld", count);
-		}
-		else if (place == _tags_top_campaign)
-		{
-			snprintf(name, name_size, "CAMPAIGN PROFILES");
-			snprintf(state, state_size, "%ld", port_tag_campaign_profiles_count());
-		}
-		else if (place == _tags_top_multiplayer)
-		{
-			snprintf(name, name_size, "MULTIPLAYER PROFILES");
-			snprintf(state, state_size, "%ld", port_tag_mp_profiles_count());
-		}
 		else
 		{
-			snprintf(name, name_size, "MAPS");
-			snprintf(state, state_size, "%d", tag_injector_map_count());
+			boolean downloaded = tags_screen.downloaded;
+			long count;
+
+			/* (each counts its tag, campaign and multiplayer profiles) */
+			tags_screen.downloaded = place == _tags_top_downloaded;
+			count = tags_listed_count() + tags_rules_listed_count(FALSE) + tags_rules_listed_count(TRUE);
+			tags_screen.downloaded = downloaded;
+			snprintf(name, name_size, place == _tags_top_downloaded ? "DOWNLOADED PROFILES" : "LOCAL PROFILES");
+			snprintf(state, state_size, "%ld", count);
+		}
+		break;
+	case _tags_list_section:
+		switch (place)
+		{
+		case _tags_section_profiles:
+			snprintf(name, name_size, "TAG PROFILES");
+			snprintf(state, state_size, "%ld", tags_listed_count());
+			break;
+		case _tags_section_campaign:
+			snprintf(name, name_size, "CAMPAIGN PROFILES");
+			snprintf(state, state_size, "%d", tags_rules_listed_count(TRUE));
+			break;
+		case _tags_section_multiplayer:
+			snprintf(name, name_size, "MULTIPLAYER PROFILES");
+			snprintf(state, state_size, "%d", tags_rules_listed_count(FALSE));
+			break;
+		default:
+			snprintf(name, name_size, "ADD TAGS TO PROFILE");
+			snprintf(state, state_size, "%d MAPS", tag_injector_map_count());
+			break;
 		}
 		break;
 	case _tags_list_profiles:
@@ -10106,9 +10207,10 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 		break;
 	case _tags_list_mp_profiles:
 	{
-		long base = port_tag_profiles_find(port_tag_mp_profiles_option(place, "profile"));
+		long rules = tags_rules_listed(FALSE, place);
+		long base = port_tag_profiles_find(port_tag_mp_profiles_option(rules, "profile"));
 
-		snprintf(name, name_size, "%s", port_tag_mp_profiles_name(place));
+		snprintf(name, name_size, "%s", port_tag_mp_profiles_name(rules));
 		upper_copy(state, state_size, base != NONE ? port_tag_profiles_name(base) : "NO PROFILE");
 		break;
 	}
@@ -10190,9 +10292,10 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 	}
 	case _tags_list_campaign_profiles:
 	{
-		long base = port_tag_profiles_find(port_tag_campaign_profiles_option(place, "profile"));
+		long rules = tags_rules_listed(TRUE, place);
+		long base = port_tag_profiles_find(port_tag_campaign_profiles_option(rules, "profile"));
 
-		snprintf(name, name_size, "%s", port_tag_campaign_profiles_name(place));
+		snprintf(name, name_size, "%s", port_tag_campaign_profiles_name(rules));
 		upper_copy(state, state_size, base != NONE ? port_tag_profiles_name(base) : "NO PROFILE");
 		break;
 	}
@@ -10409,30 +10512,46 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				"the randomizer or as a campaign profile says. A screen before the level chooses which, or none.\n \n"
 				"A, left or right turns it on or off.");
 		}
-		else if (place == _tags_top_campaign)
+		else if (place == _tags_top_local)
+		{
+			snprintf(title, title_size, "Local Profiles");
+			snprintf(text, text_size, "Your own profiles: the tag profiles, and the campaign and multiplayer profiles "
+				"that play them. ADD TAGS TO PROFILE takes tags out of maps into one.\n \nA lists them.");
+		}
+		else if (place == _tags_top_downloaded)
+		{
+			snprintf(title, title_size, "Downloaded Profiles");
+			snprintf(text, text_size, "Other players' profiles, from their creator profiles and the network games "
+				"played: tag profiles, and the campaign and multiplayer profiles published with them. Each is kept as "
+				"its creator made it: MAKE A COPY makes one of your own to change.%s\n \nA lists them.",
+				tags_updates_waiting() ? "\n \nA tag profile has an update: follow the yellow." : "");
+		}
+		break;
+	case _tags_list_section:
+		if (place == _tags_section_campaign)
 		{
 			snprintf(title, title_size, "Campaign Profiles");
 			snprintf(text, text_size, "How a campaign level played alone plays a profile's weapons and AI, in the "
 				"randomizer's place: the level's weapons and enemies swapped for them, and the weapons its AI "
 				"hold. The screen before the level chooses one.\n \nA lists them.");
 		}
-		else if (place == _tags_top_multiplayer)
+		else if (place == _tags_section_multiplayer)
 		{
 			snprintf(title, title_size, "Multiplayer Profiles");
 			snprintf(text, text_size, "How a multiplayer game on the game's own maps plays a profile's weapons: "
 				"swapped for the map's, and as the players' loadouts. Server Setup's TAG PROFILE chooses one for a "
 				"game you host; its players download the weapons from you.\n \nA lists them.");
 		}
-		else if (place == _tags_top_downloaded)
+		else if (place == _tags_section_profiles && tags_screen.downloaded)
 		{
-			snprintf(title, title_size, "Downloaded Profiles");
-			snprintf(text, text_size, "The profiles of the network games played, each kept as its owner made it, "
-				"once: a newer one of the owner's takes its place. A lists them, to see a profile's tags and play it.\n "
-				"\nMAKE A COPY there makes one of your own to change, and DELETE, twice, deletes it. OLD FORMAT "
-				"ones came from builds before these: they say nothing of who made them, and their copies cannot be "
-				"published.");
+			snprintf(title, title_size, "Downloaded Tag Profiles");
+			snprintf(text, text_size, "The profiles of the network games played and of creator profiles, each kept as "
+				"its owner made it, once: a newer one of the owner's takes its place. A lists them, to see a "
+				"profile's tags and play it.\n \nMAKE A COPY there makes one of your own to change, and DELETE, "
+				"twice, deletes it. OLD FORMAT ones came from builds before these: they say nothing of who made them, "
+				"and their copies cannot be published.");
 		}
-		else if (place == _tags_top_profiles)
+		else if (place == _tags_section_profiles)
 		{
 			snprintf(title, title_size, "Tag Profiles");
 			snprintf(text, text_size, "The profiles, each with its tags' size. A lists them, to see a profile's tags, "
@@ -10443,7 +10562,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 		{
 			char reason[160];
 
-			snprintf(title, title_size, "Maps");
+			snprintf(title, title_size, "Add Tags To Profile");
 			if (!tag_injector_maps_available(reason, sizeof(reason)))
 				snprintf(text, text_size, "%s", reason);
 			else
@@ -10828,14 +10947,15 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				"is a file of the tag_injector folder's multiplayer folder.");
 			break;
 		}
+		place = (short)tags_rules_listed(FALSE, place);
 		base = port_tag_profiles_find(port_tag_mp_profiles_option(place, "profile"));
 		snprintf(title, title_size, "%s", port_tag_mp_profiles_name(place));
 		if (base == NONE)
 			snprintf(text, text_size, "Its profile (%s) is not there: A, then TAG PROFILE, chooses another.",
 				port_tag_mp_profiles_option(place, "profile"));
 		else
-			snprintf(text, text_size, "Plays the %ld weapons on of %s.\n \nA opens its settings: there DELETE "
-				"PROFILE, twice, deletes it.", tag_injector_profile_enabled_count(base, 'weap'),
+			snprintf(text, text_size, "Plays the %ld weapons on of %s.\n \nA opens its settings: there DELETE, "
+				"twice, deletes it, and PUBLISH shares it with its tag profile.", tag_injector_profile_enabled_count(base, 'weap'),
 				port_tag_profiles_name(base));
 		break;
 	}
@@ -10896,6 +11016,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				"PROFILES. Each is a file of the tag_injector folder's campaign folder.");
 			break;
 		}
+		place = (short)tags_rules_listed(TRUE, place);
 		base = port_tag_profiles_find(port_tag_campaign_profiles_option(place, "profile"));
 		snprintf(title, title_size, "%s", port_tag_campaign_profiles_name(place));
 		if (base == NONE)
@@ -10903,7 +11024,7 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 				port_tag_campaign_profiles_option(place, "profile"));
 		else
 			snprintf(text, text_size, "Plays the %ld weapons and %ld AI on of %s.\n \nA opens its settings: there "
-				"DELETE PROFILE, twice, deletes it.", tag_injector_profile_enabled_count(base, 'weap'),
+				"DELETE, twice, deletes it, and PUBLISH shares it with its tag profile.", tag_injector_profile_enabled_count(base, 'weap'),
 				tag_injector_profile_enabled_count(base, 'actv'), port_tag_profiles_name(base));
 		break;
 	}
@@ -11333,6 +11454,8 @@ static boolean tags_choose(struct widget_instance *widget)
 
 	if (place == NONE)
 		return FALSE;
+	if (tags_rules_read_only())
+		return TRUE;
 	tags_screen.chosen[tags_screen.list] = place;
 	tags_screen.message[0] = 0;
 	tags_screen.shown[0] = 0;
@@ -11344,23 +11467,35 @@ static boolean tags_choose(struct widget_instance *widget)
 			config_write("game.tag_injection", config_boolean("game.tag_injection") ? "false" : "true");
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
 		}
-		else if (place == _tags_top_profiles || place == _tags_top_downloaded)
+		else
 		{
+			/* (its section: a new one's from its first row) */
+			if (tags_screen.downloaded != (place == _tags_top_downloaded))
+				tags_screen.chosen[_tags_list_section] = 0;
 			tags_screen.downloaded = place == _tags_top_downloaded;
+			port_tag_mp_profiles_scan();
+			port_tag_campaign_profiles_scan();
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			tags_list_open(list, _tags_list_section, tags_screen.chosen[_tags_list_section]);
+		}
+		break;
+	case _tags_list_section:
+		if (place == _tags_section_profiles)
+		{
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
 			tags_list_open(list, _tags_list_profiles, tags_listed_place(tags_screen.profile));
 		}
-		else if (place == _tags_top_multiplayer)
+		else if (place == _tags_section_multiplayer)
 		{
 			port_tag_mp_profiles_scan();
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
-			tags_list_open(list, _tags_list_mp_profiles, (short)MAX(0, tags_screen.mp_profile));
+			tags_list_open(list, _tags_list_mp_profiles, tags_rules_listed_place(FALSE, tags_screen.mp_profile));
 		}
-		else if (place == _tags_top_campaign)
+		else if (place == _tags_section_campaign)
 		{
 			port_tag_campaign_profiles_scan();
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
-			tags_list_open(list, _tags_list_campaign_profiles, (short)MAX(0, tags_screen.campaign_profile));
+			tags_list_open(list, _tags_list_campaign_profiles, tags_rules_listed_place(TRUE, tags_screen.campaign_profile));
 		}
 		else if (!tag_injector_maps_available(reason, sizeof(reason)))
 		{
@@ -11714,7 +11849,9 @@ static boolean tags_choose(struct widget_instance *widget)
 		break;
 	}
 	case _tags_list_mp_profiles:
-		tags_screen.mp_profile = place;
+		tags_screen.mp_profile = tags_rules_listed(FALSE, place);
+		if (tags_screen.mp_profile == NONE)
+			return FALSE;
 		tags_screen.mp_deleting = NONE;
 		ui_play_audio_feedback_sound(SOUND_FORWARD);
 		tags_list_open(list, _tags_list_mp_profile, 0);
@@ -11768,7 +11905,9 @@ static boolean tags_choose(struct widget_instance *widget)
 			tags_screen.campaign_profile, tags_campaign_base(), tags_campaign_player_keys);
 		break;
 	case _tags_list_campaign_profiles:
-		tags_screen.campaign_profile = place;
+		tags_screen.campaign_profile = tags_rules_listed(TRUE, place);
+		if (tags_screen.campaign_profile == NONE)
+			return FALSE;
 		tags_screen.campaign_deleting = NONE;
 		ui_play_audio_feedback_sound(SOUND_FORWARD);
 		tags_list_open(list, _tags_list_campaign_profile, 0);
@@ -11933,7 +12072,7 @@ static boolean tags_step(struct widget_instance *widget, short step)
 {
 	short place = tag_row_place(tag_row(widget));
 
-	if (place == NONE)
+	if (place == NONE || tags_rules_read_only())
 		return TRUE;
 	tags_screen.message[0] = 0;
 	tags_screen.shown[0] = 0;
@@ -12056,7 +12195,8 @@ static boolean tags_back(struct widget_instance *widget, boolean *widget_deleted
 	tags_screen.removing = NONE;
 	switch (tags_screen.list)
 	{
-	case _tags_list_profiles: up = _tags_list_top; break;
+	case _tags_list_section: up = _tags_list_top; break;
+	case _tags_list_profiles: up = _tags_list_section; break;
 	case _tags_list_published: up = _tags_list_top; break;
 	case _tags_list_rebuild:
 		/* (one being made goes on: its list shown again from its row) */
@@ -12078,7 +12218,7 @@ static boolean tags_back(struct widget_instance *widget, boolean *widget_deleted
 		break;
 	case _tags_list_tag: up = _tags_list_profile; break;
 	case _tags_list_snap_points: up = _tags_list_tag; break;
-	case _tags_list_kinds: up = _tags_list_top; break;
+	case _tags_list_kinds: up = _tags_list_section; break;
 	case _tags_list_stock: up = _tags_list_kinds; break;
 	case _tags_list_browse: up = _tags_list_kinds; break;
 	case _tags_list_folder:
@@ -12092,7 +12232,7 @@ static boolean tags_back(struct widget_instance *widget, boolean *widget_deleted
 		up = tags_browse_list();
 		break;
 	case _tags_list_tags: up = _tags_list_categories; break;
-	case _tags_list_mp_profiles: up = _tags_list_top; break;
+	case _tags_list_mp_profiles: up = _tags_list_section; break;
 	case _tags_list_mp_profile:
 		tags_screen.mp_deleting = NONE;
 		up = _tags_list_mp_profiles;
@@ -12101,7 +12241,7 @@ static boolean tags_back(struct widget_instance *widget, boolean *widget_deleted
 	case _tags_list_mp_bipeds: up = _tags_list_mp_profile; break;
 	case _tags_list_mp_player: up = _tags_list_mp_bipeds; break;
 	case _tags_list_campaign_player: up = _tags_list_campaign_profile; break;
-	case _tags_list_campaign_profiles: up = _tags_list_top; break;
+	case _tags_list_campaign_profiles: up = _tags_list_section; break;
 	case _tags_list_campaign_profile:
 		tags_screen.campaign_deleting = NONE;
 		up = _tags_list_campaign_profiles;
@@ -12153,6 +12293,7 @@ static short tags_buttons(void)
 	switch (tags_screen.list)
 	{
 	case _tags_list_top:
+	case _tags_list_section:
 		return _tags_buttons_none;
 	case _tags_list_published:
 	case _tags_list_rebuild:
@@ -12197,9 +12338,23 @@ static boolean tags_new_profile(void)
 	short buttons = tags_buttons();
 
 	if (tags_screen.naming != _tags_naming_none || buttons == _tags_buttons_none ||
-		buttons == _tags_buttons_mp_profile || buttons == _tags_buttons_campaign_profile ||
-		(buttons == _tags_buttons_profiles && tags_screen.downloaded))
+		((buttons == _tags_buttons_profiles || buttons == _tags_buttons_mp_profiles ||
+		buttons == _tags_buttons_campaign_profiles) && tags_screen.downloaded))
 		return TRUE;
+	/* (a multiplayer or campaign profile's DUPLICATE, or MAKE A COPY) */
+	if (buttons == _tags_buttons_mp_profile || buttons == _tags_buttons_campaign_profile)
+	{
+		boolean campaign;
+		long rules = tags_rules_shown(&campaign);
+		char copy[TAG_PROFILE_NAME + 1];
+
+		if (rules == NONE)
+			return TRUE;
+		snprintf(copy, sizeof(copy), "%.*s 2", TAG_PROFILE_NAME - 2, campaign ? port_tag_campaign_profiles_name(rules) :
+			port_tag_mp_profiles_name(rules));
+		tags_name_ask(_tags_naming_rules_copy, copy, TAG_PROFILE_NAME);
+		return TRUE;
+	}
 	if (buttons == _tags_buttons_mp_profiles)
 	{
 		tags_name_ask(_tags_naming_mp_profile, NULL, TAG_PROFILE_NAME);
@@ -12270,8 +12425,9 @@ static boolean tags_profile_button(struct widget_instance *widget)
 		if (tags_screen.campaign_deleting != campaign_profile)
 		{
 			tags_screen.campaign_deleting = campaign_profile;
-			snprintf(text, sizeof(text), "DELETE PROFILE again deletes the campaign profile %s (not its tags' "
-				"profile).", port_tag_campaign_profiles_name(campaign_profile));
+			snprintf(text, sizeof(text), "DELETE again deletes the campaign profile %s (not its tag profile%s).",
+				port_tag_campaign_profiles_name(campaign_profile), tag_publish_rules_state(TRUE, campaign_profile) >=
+				_tag_publish_rules_published ? "; TAKE DOWN first takes it off the community server" : "");
 			tags_message(text);
 			ui_play_audio_feedback_sound(SOUND_CURSOR);
 			return TRUE;
@@ -12301,8 +12457,9 @@ static boolean tags_profile_button(struct widget_instance *widget)
 		if (tags_screen.mp_deleting != mp_profile)
 		{
 			tags_screen.mp_deleting = mp_profile;
-			snprintf(text, sizeof(text), "DELETE PROFILE again deletes the multiplayer profile %s (not its weapons' "
-				"profile).", port_tag_mp_profiles_name(mp_profile));
+			snprintf(text, sizeof(text), "DELETE again deletes the multiplayer profile %s (not its tag profile%s).",
+				port_tag_mp_profiles_name(mp_profile), tag_publish_rules_state(FALSE, mp_profile) >=
+				_tag_publish_rules_published ? "; TAKE DOWN first takes it off the community server" : "");
 			tags_message(text);
 			ui_play_audio_feedback_sound(SOUND_CURSOR);
 			return TRUE;
@@ -12375,7 +12532,8 @@ static wchar_t const *tags_rules_button_text(void)
 	boolean campaign;
 	long rules = tags_rules_shown(&campaign);
 
-	switch (rules == NONE ? _tag_publish_rules_none : tag_publish_rules_state(campaign, rules))
+	switch (rules == NONE || tags_rules_downloaded(campaign, rules) ? _tag_publish_rules_none :
+		tag_publish_rules_state(campaign, rules))
 	{
 	case _tag_publish_rules_unpublished: return L"PUBLISH";
 	case _tag_publish_rules_sending: return L"PUBLISHING...";
@@ -12499,6 +12657,9 @@ static void tags_buttons_update(struct widget_instance *list)
 	char view[ROW_TEXT_LENGTH];
 	char shown[sizeof(tags_screen.buttons_shown)];
 	wchar_t wide[ROW_TEXT_LENGTH];
+	boolean rules_campaign;
+	long rules = tags_rules_shown(&rules_campaign);
+	boolean rules_downloaded = tags_rules_downloaded(rules_campaign, rules);
 
 	/* (a long name cut short: the button is a third of the bar) */
 	view[0] = 0;
@@ -12509,8 +12670,8 @@ static void tags_buttons_update(struct widget_instance *list)
 		upper_copy(name, sizeof(name), port_tag_profiles_name(tags_screen.profile));
 		snprintf(view, sizeof(view), "VIEW %.14s%s PROFILE", name, strlen(name) > 14 ? "..." : "");
 	}
-	snprintf(shown, sizeof(shown), "%d %d %d %c%c%d %d %s", buttons, tags_screen.downloaded,
-		tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile),
+	snprintf(shown, sizeof(shown), "%d %d %d%d %c%c%d %d %s", buttons, tags_screen.downloaded,
+		tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile), rules_downloaded,
 		publish ? (char)publish[0] : '-', publish && publish[0] ? (char)publish[ustrlen(publish) - 1] : '-',
 		publish ? (int)ustrlen(publish) : 0, publishing, view);
 	if (!strcmp(shown, tags_screen.buttons_shown))
@@ -12524,17 +12685,19 @@ static void tags_buttons_update(struct widget_instance *list)
 	if (!new_button || !profile_button || !delete_button || !publish_button || !range_button)
 		return;
 	snprintf(tags_screen.buttons_shown, sizeof(tags_screen.buttons_shown), "%s", shown);
-	tags_button_show(new_button, publishing || buttons == _tags_buttons_none || buttons == _tags_buttons_mp_profile ||
-		buttons == _tags_buttons_campaign_profile ||
-		(buttons == _tags_buttons_profiles && tags_screen.downloaded) ? NULL :
+	tags_button_show(new_button, publishing || buttons == _tags_buttons_none ||
+		((buttons == _tags_buttons_profiles || buttons == _tags_buttons_mp_profiles ||
+		buttons == _tags_buttons_campaign_profiles) && tags_screen.downloaded) ? NULL :
 		buttons == _tags_buttons_profile ? (tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile) ?
-			L"MAKE A COPY" : L"DUPLICATE") : L"NEW PROFILE");
+			L"MAKE A COPY" : L"DUPLICATE") :
+		buttons == _tags_buttons_mp_profile || buttons == _tags_buttons_campaign_profile ?
+			(rules_downloaded ? L"MAKE A COPY" : L"DUPLICATE") : L"NEW PROFILE");
 	mods_wide_text(view, wide, ROW_TEXT_LENGTH);
-	tags_button_show(profile_button, buttons == _tags_buttons_mp_profile ||
-		buttons == _tags_buttons_campaign_profile ? L"DELETE PROFILE" : view[0] ? wide : NULL);
-	/* (a tag profile's lists: DELETE, PUBLISH (or UPDATE, or BOOST), and
-	FIRING RANGE at the top right) */
-	tags_button_show(delete_button, buttons == _tags_buttons_profile && !publishing ? L"DELETE" : NULL);
+	tags_button_show(profile_button, view[0] ? wide : NULL);
+	/* (a tag profile's lists, and a multiplayer or campaign profile's: DELETE,
+	PUBLISH (or UPDATE, or BOOST), and FIRING RANGE at the top right) */
+	tags_button_show(delete_button, (buttons == _tags_buttons_profile || buttons == _tags_buttons_mp_profile ||
+		buttons == _tags_buttons_campaign_profile) && !publishing ? L"DELETE" : NULL);
 	tags_button_show(publish_button, publish);
 	tags_button_show(range_button, buttons == _tags_buttons_profile && tags_screen.profile != NONE ? L"FIRING RANGE" :
 		NULL);
@@ -12559,6 +12722,44 @@ void tag_injector_profiles_poll(void)
 	name[character] = 0;
 	if (!virtual_keyboard_last_exit_saved_text())
 		return;
+	if (naming == _tags_naming_rules_copy)
+	{
+		boolean campaign;
+		long rules = tags_rules_shown(&campaign);
+		char original[TAG_PROFILE_NAME + 8];
+
+		if (rules == NONE)
+			return;
+		snprintf(original, sizeof(original), "%s", campaign ? port_tag_campaign_profiles_name(rules) :
+			port_tag_mp_profiles_name(rules));
+		profile = port_tag_rules_duplicate(campaign, rules, name);
+		if (profile == NONE)
+		{
+			tags_message("The copy cannot be made: its name needs a letter or a digit, or its file could not be "
+				"written (the log says why).");
+			return;
+		}
+		/* (the copy's settings shown: the player's own, among the local ones) */
+		tags_screen.downloaded = FALSE;
+		if (campaign)
+		{
+			tags_screen.campaign_profile = profile;
+			tags_screen.campaign_deleting = NONE;
+			tags_screen.chosen[_tags_list_campaign_profiles] = tags_rules_listed_place(TRUE, profile);
+		}
+		else
+		{
+			tags_screen.mp_profile = profile;
+			tags_screen.mp_deleting = NONE;
+			tags_screen.chosen[_tags_list_mp_profiles] = tags_rules_listed_place(FALSE, profile);
+		}
+		snprintf(text, sizeof(text), "Made %s, a copy of %s.", campaign ? port_tag_campaign_profiles_name(profile) :
+			port_tag_mp_profiles_name(profile), original);
+		tags_message(text);
+		tags_screen.shown[0] = 0;
+		csmemset(tags_screen.row_shown, 0, sizeof(tags_screen.row_shown));
+		return;
+	}
 	if (naming == _tags_naming_campaign_name)
 	{
 		if (!port_tag_campaign_profiles_rename(tags_screen.campaign_profile, name))
@@ -12580,7 +12781,7 @@ void tag_injector_profiles_poll(void)
 		}
 		social_creator_add(_social_creator_campaign_profiles, 1);
 		tags_screen.campaign_profile = profile;
-		tags_screen.chosen[_tags_list_campaign_profiles] = (short)profile;
+		tags_screen.chosen[_tags_list_campaign_profiles] = tags_rules_listed_place(TRUE, profile);
 		snprintf(text, sizeof(text), "Made %s, playing %s. A opens its settings.",
 			port_tag_campaign_profiles_name(profile), base != NONE ? port_tag_profiles_name(base) : "no profile yet");
 		tags_message(text);
@@ -12609,7 +12810,7 @@ void tag_injector_profiles_poll(void)
 		}
 		social_creator_add(_social_creator_multiplayer_profiles, 1);
 		tags_screen.mp_profile = profile;
-		tags_screen.chosen[_tags_list_mp_profiles] = (short)profile;
+		tags_screen.chosen[_tags_list_mp_profiles] = tags_rules_listed_place(FALSE, profile);
 		snprintf(text, sizeof(text), "Made %s, playing %s. A opens its settings.", port_tag_mp_profiles_name(profile),
 			base != NONE ? port_tag_profiles_name(base) : "no profile yet");
 		tags_message(text);
@@ -18098,6 +18299,17 @@ boolean pc_menu_text_color(struct widget_instance *widget, real_argb_color *colo
 		if (social_menu_requests_waiting() <= 0)
 			return FALSE;
 		rgba = SOCIAL_HINT_REQUESTS_COLOR;
+		color->red = (real)((rgba >> 24) & 0xFF) / 255.0f;
+		color->green = (real)((rgba >> 16) & 0xFF) / 255.0f;
+		color->blue = (real)((rgba >> 8) & 0xFF) / 255.0f;
+		return TRUE;
+	}
+	/* (a downloaded tag profile's UPDATE: the yellow road's end) */
+	if (widget->name && !strcmp(widget->name, "button_publish") && tags_buttons() == _tags_buttons_profile &&
+		tags_screen.list != _tags_list_publish && tags_screen.list != _tags_list_pictures && tags_screen.profile != NONE &&
+		port_tag_profiles_downloaded(tags_screen.profile) && port_tag_profiles_update_revision(tags_screen.profile))
+	{
+		rgba = TAG_FAILED_COLOR;
 		color->red = (real)((rgba >> 24) & 0xFF) / 255.0f;
 		color->green = (real)((rgba >> 16) & 0xFF) / 255.0f;
 		color->blue = (real)((rgba >> 8) & 0xFF) / 255.0f;

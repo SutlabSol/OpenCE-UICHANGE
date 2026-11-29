@@ -1080,6 +1080,11 @@ char *port_tag_rules_text(int campaign, long profile)
 	return found ? profile_text(rules_kind(campaign), found, 1) : NULL;
 }
 
+void port_tag_rules_text_free(char *text)
+{
+	free(text);
+}
+
 long port_tag_rules_find(int campaign, const char *key, const char *value)
 {
 	struct profile_kind *kind = rules_kind(campaign);
@@ -1147,4 +1152,48 @@ long port_tag_rules_import(int campaign, const char *text, const char *profile, 
 	profile_dispose(&read);
 	kind_scan(kind);
 	return kind_find(kind, file);
+}
+
+long port_tag_rules_duplicate(int campaign, long profile, const char *name)
+{
+	struct profile_kind *kind = rules_kind(campaign);
+	struct mp_profile *found = profile_get(kind, profile);
+	struct mp_profile made;
+	char base[MAXIMUM_FILE_LENGTH - 8];
+	long index;
+	size_t key;
+
+	if (!found || !name)
+		return -1;
+	snprintf(base, sizeof(base), "%s", name);
+	if (!file_name_clean(base))
+		return -1;
+	memset(&made, 0, sizeof(made));
+	value_copy(made.name, sizeof(made.name), name);
+	memcpy(made.options, found->options, sizeof(made.options));
+	/* (the copy the player's own, never published: none of its source's
+	publishing) */
+	for (key = 0; key < sizeof(unshared_keys) / sizeof(unshared_keys[0]); key++)
+	{
+		if (strcmp(unshared_keys[key], "profile") && option_index(kind, unshared_keys[key]) >= 0)
+			made.options[option_index(kind, unshared_keys[key])][0] = 0;
+	}
+	for (index = 0; index < found->manual_count; index++)
+	{
+		if (!manual_add(&made, found->manual[index].section, found->manual[index].key, found->manual[index].path))
+		{
+			profile_dispose(&made);
+			return -1;
+		}
+	}
+	if (!file_choose(kind, &made, base) || !profile_write(kind, &made))
+	{
+		profile_dispose(&made);
+		return -1;
+	}
+	snprintf(base, sizeof(base), "%s", made.file);
+	platform_log("tag injector: copied the %s profile %s as %s", kind->what, found->name, made.name);
+	profile_dispose(&made);
+	kind_scan(kind);
+	return kind_find(kind, base);
 }
