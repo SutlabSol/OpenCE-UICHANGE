@@ -8,6 +8,7 @@
 #include "social_chat.h"
 #include "tag_rebuild.h"
 #include "tag_publish.h"
+#include "profile_pictures.h"
 #include "../src/community_net.h"
 #include "../src/server_json.h"
 
@@ -129,6 +130,9 @@ static struct
 		char owner[PLAYER_CODE_SIZE];
 		long revision;
 		long downloads;
+		/* its published pictures' hashes (profile_pictures.c) */
+		char pictures[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE];
+		short picture_count;
 	} entries[2][PLAYER_ENTRIES];
 	short entry_counts[2];
 	/* the newest revisions said already, so each is said once */
@@ -575,6 +579,27 @@ static void publish_answered(
 					revision = 0;
 					server_json_get_number(&document, server_json_member(&document, entry, "downloads"), &revision);
 					publish.entries[kind][index].downloads = (long)revision;
+					/* (its pictures, as the server has them) */
+					{
+						int pictures = server_json_member(&document, entry, "pictures");
+						short picture;
+
+						publish.entries[kind][index].picture_count = 0;
+						for (picture = 0; pictures >= 0 && picture < PROFILE_PICTURES_CHOSEN; picture++)
+						{
+							int element = server_json_element(&document, pictures, picture);
+							char hash[PROFILE_PICTURE_HASH_SIZE + 8];
+
+							if (element < 0)
+								break;
+							if (server_json_get_string(&document, element, hash, sizeof(hash)) &&
+								strlen(hash) == PROFILE_PICTURE_HASH_LENGTH)
+							{
+								snprintf(publish.entries[kind][index].pictures[publish.entries[kind][index].picture_count++],
+									PROFILE_PICTURE_HASH_SIZE, "%s", hash);
+							}
+						}
+					}
 					publish.entry_counts[kind]++;
 				}
 			}
@@ -596,6 +621,8 @@ void tag_publish_tick(
 
 	if (!publish_online())
 		return;
+	/* (the profiles' pictures, sent and downloaded: profile_pictures.c) */
+	profile_pictures_tick();
 	if (publish.ticket)
 	{
 		int status = 0;
@@ -759,6 +786,21 @@ long tag_publish_player_entry_downloads(
 	short kind = boosted ? 1 : 0;
 
 	return index >= 0 && index < publish.entry_counts[kind] ? publish.entries[kind][index].downloads : 0;
+}
+
+short tag_publish_player_entry_pictures(
+	boolean boosted,
+	short index,
+	char const **hashes)
+{
+	short kind = boosted ? 1 : 0;
+	short picture;
+
+	if (index < 0 || index >= publish.entry_counts[kind])
+		return 0;
+	for (picture = 0; picture < publish.entries[kind][index].picture_count; picture++)
+		hashes[picture] = publish.entries[kind][index].pictures[picture];
+	return publish.entries[kind][index].picture_count;
 }
 
 void tag_publish_downloaded(

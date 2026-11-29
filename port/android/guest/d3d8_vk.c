@@ -956,6 +956,8 @@ host reads them during the call and nothing later. */
 void host_vk_submit(unsigned int commands, unsigned int size);
 /* the highest submission the GPU has finished (imported, not yet called) */
 unsigned int host_vk_retired(void);
+/* every stream handed over run (the render thread's: a picture's readback, written as its PRESENT runs) */
+void host_vk_render_thread_drain(void);
 /* the shader service (host_vk_shaders.c; the imports pass a 64-bit hash in one register) */
 void host_vk_shader_compile(uint32_t stage, uint64_t hash, uint32_t glsl, uint32_t glsl_size);
 uint32_t host_vk_shader_find(uint32_t stage, uint64_t hash, uint32_t status_out);
@@ -4559,7 +4561,10 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			command->readback = (uint32_t)(uintptr_t)picture;
 		}
 		stream_flush();
-		/* (the host copied the pixels in during the hand-over) */
+		/* (the host copied the pixels in as it ran the PRESENT: on the render
+		thread, after the hand-over returned, so waited for) */
+		if (picture)
+			host_vk_render_thread_drain();
 		if (picture)
 		{
 			map_pictures_capture_take(picture, picture_width, picture_height, picture_width * 4, 1);

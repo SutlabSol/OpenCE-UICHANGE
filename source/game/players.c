@@ -5248,6 +5248,15 @@ void players_update_before_game(
 						"c:\\halo\\SOURCE\\game\\players.c",
 						0x2E5,
 						(NONE == control_data.zoom_level) || ((control_data.zoom_level >= 0)));
+					/* port: a Tag Injector profile's pictures taken in the firing
+					range: the player stands for them, and action takes one
+					(port/linux/game/profile_pictures.c) */
+					{
+						extern void profile_pictures_player_control(long unit_index,
+							struct unit_control_data *control);
+
+						profile_pictures_player_control(player->unit_index, &control_data);
+					}
 					unit_control(player->unit_index, &control_data);
 					/* port: the firing range's mirror moves as the player does
 					(port/linux/game/firing_range.c) */

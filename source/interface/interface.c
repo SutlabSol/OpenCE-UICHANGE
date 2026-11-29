@@ -114,6 +114,7 @@ symbols in this file:
 #include "frame_rate_display.h" /* port: port/linux/game/frame_rate_display.c */
 #include "social_chat.h" /* port: port/linux/game/social_chat.c */
 #include "touch_cinematic.h" /* port: port/linux/game/touch_cinematic.c */
+#include "profile_pictures.h" /* port: port/linux/game/profile_pictures.c */
 
 /* ---------- constants */
 
@@ -394,6 +395,11 @@ union argb_color *interface_get_rgb_color(
 void interface_draw_fullscreen_overlays(
 	void)
 {
+	/* port: nothing over a Tag Injector profile's picture being taken in the
+	firing range; its panel over the game otherwise
+	(port/linux/game/profile_pictures.c) */
+	if (profile_pictures_hiding())
+		return;
 	cinematic_render();
 	/* port: the touchscreen's skip button, in the letterbox's bar
 	(port/linux/game/touch_cinematic.c) */
@@ -436,6 +442,7 @@ void interface_draw_fullscreen_overlays(
 	/* port: the host's screen, hosting from the menus, in place of the game
 	(port/linux/game/host_dashboard.c) */
 	host_dashboard_draw();
+	profile_pictures_draw();
 	/* port: the overlay menu, over everything (port/linux/game/overlay_menu.c) */
 	overlay_menu_draw();
 
@@ -627,6 +634,10 @@ void interface_draw_screen(
 	player: no HUD, nor the game type's view of a player (its line is drawn
 	over the screen, network_replay_playback_draw) */
 	if (network_replay_viewing())
+		return;
+	/* port: nor while a Tag Injector profile's picture is taken in the firing
+	range (port/linux/game/profile_pictures.c) */
+	if (profile_pictures_hiding())
 		return;
 
 	weapon_hud_index = interface_get_weapon_hud_index(&flashlight_power);

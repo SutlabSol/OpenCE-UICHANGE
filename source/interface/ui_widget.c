@@ -659,6 +659,7 @@ struct widget_instance;
 #include "tag_preview.h" /* port: port/linux/game/tag_preview.c */
 #include "tag_pack.h" /* port: port/linux/game/tag_pack.c */
 #include "tag_rebuild.h" /* port: port/linux/game/tag_rebuild.c */
+#include "profile_pictures.h" /* port: port/linux/game/profile_pictures.c */
 #include "map_manager.h" /* port: port/linux/game/map_manager.c */
 #include "interface/ui_widget_event_handler_functions.h"
 #include "interface/ui_widget_text_search_and_replace_functions.h"
@@ -7360,8 +7361,9 @@ static void ui_widgets_process_mouse(
 	ui_debug_frame++;
 	/* port: the overlay menu takes the pointer while it is open, over the
 	menus or the game (port/linux/game/overlay_menu.c) */
+	/* port: and the firing range's pictures panel (port/linux/game/profile_pictures.c) */
 	pointer_active = halo_ui_pointer_update(ui_mouse_menus_active() || overlay_menu_open() ||
-		social_chat_wants_pointer(), &pointer) != 0;
+		social_chat_wants_pointer() || profile_pictures_panel_shown(), &pointer) != 0;
 	if (overlay_menu_open())
 	{
 		if (pointer_active)
@@ -7421,7 +7423,11 @@ static void ui_widgets_process_mouse(
 		}
 		/* (a click on the carnage report's touchscreen buttons is the
 		report's: touch_postgame.c) */
-		if (pointer.left_clicks &&
+		if (pointer.left_clicks && profile_pictures_click(pointer.click_x, pointer.click_y))
+		{
+			/* (the firing range's pictures panel's: profile_pictures.c) */
+		}
+		else if (pointer.left_clicks &&
 			(!game_engine_showing_postgame() || !touch_postgame_click(pointer.click_x, pointer.click_y)))
 		{
 			ui_mouse_click_pending = TRUE;
@@ -7621,6 +7627,7 @@ static void widget_instance_render_recursive(
 	/* port: (custom_edition_maps_picture, tag_preview_picture) */
 	struct bitmap_data *custom_edition_picture;
 	struct bitmap_data *tag_preview_picture_shown;
+	boolean profile_picture_shown = FALSE;
 	short frame_index;
 
 	short mcc_picture_index; /* port: MCC owns its preview cache. */
@@ -7669,7 +7676,12 @@ static void widget_instance_render_recursive(
 		tag_preview_picture_shown = NULL;
 		if (!custom_edition_picture && widget->name && !strcmp(widget->name, "tag_preview"))
 		{
-			tag_preview_picture_shown = tag_preview_picture();
+			/* port: (the Tag Injector's PICTURES list: the picture chosen,
+			port/linux/game/profile_pictures.c) */
+			tag_preview_picture_shown = profile_pictures_menu_picture();
+			profile_picture_shown = tag_preview_picture_shown != NULL;
+			if (!tag_preview_picture_shown)
+				tag_preview_picture_shown = tag_preview_picture();
 		}
 		/* port: (and the Map Manager's picture of the row chosen, over its
 		map_picture widget, the same way: port/linux/game/map_manager.c) */
@@ -7842,6 +7854,26 @@ static void widget_instance_render_recursive(
 				texels.x1 = (short)((long)(bounds.x1 - bounds.x0) * bitmap->width / frame_width);
 				texels.y1 = (short)((long)(bounds.y1 - bounds.y0) * bitmap->height / frame_height);
 				shown = bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0;
+			}
+			/* port: a profile's picture kept its shape, in the middle
+			(port/linux/game/profile_pictures.c) */
+			if (shown && profile_picture_shown)
+			{
+				short fitted = (short)((long)(bounds.y1 - bounds.y0) * PROFILE_PICTURE_WIDTH / PROFILE_PICTURE_HEIGHT);
+
+				if (fitted < bounds.x1 - bounds.x0)
+				{
+					bounds.x0 = (short)(bounds.x0 + (bounds.x1 - bounds.x0 - fitted) / 2);
+					bounds.x1 = (short)(bounds.x0 + fitted);
+				}
+				else
+				{
+					fitted = (short)((long)(bounds.x1 - bounds.x0) * PROFILE_PICTURE_HEIGHT / PROFILE_PICTURE_WIDTH);
+					bounds.y0 = (short)(bounds.y0 + (bounds.y1 - bounds.y0 - fitted) / 2);
+					bounds.y1 = (short)(bounds.y0 + fitted);
+				}
+				/* (as it was taken: not the widget's tint) */
+				color = 0xFFFFFFFFUL;
 			}
 			/* port: retain native drawing unless a recognized PC-menu legend is replaced. */
 			if (shown && !menu_button_glyph_draw(menu_functions_glyph_button(widget, ui_mouse_key_button(widget)),

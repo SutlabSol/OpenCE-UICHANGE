@@ -2453,6 +2453,88 @@ char const *firing_range_profile(
 	return firing_range.active ? firing_range.profile : "";
 }
 
+boolean firing_range_picture_area(
+	short kind,
+	real_rectangle3d *area,
+	real_rectangle3d *room)
+{
+	short bench_count = range_bench_count(firing_range.weapon_count);
+	short column_count = (short)((firing_range.ai_count + RANGE_AIS_PER_COLUMN - 1) / RANGE_AIS_PER_COLUMN);
+
+	if (!firing_range.active || !firing_range.bsp_written)
+		return FALSE;
+	/* (the room, as range_layout_make has it) */
+	{
+		real west = RANGE_BENCH_FIRST_X - (bench_count - 1) * RANGE_BENCH_SPACING - RANGE_BENCH_WIDTH * 0.5f;
+		real east = RANGE_AI_FIRST_X + (column_count - 1) * RANGE_BENCH_SPACING;
+
+		room->x0 = MIN(-RANGE_ARENA_HALF_WIDTH - RANGE_ARENA_WALL_THICKNESS, west) - RANGE_ROOM_MARGIN;
+		room->x1 = MAX(RANGE_ARENA_HALF_WIDTH + RANGE_ARENA_WALL_THICKNESS, east) + RANGE_ROOM_MARGIN;
+		room->y0 = RANGE_MIRROR_Y - RANGE_MIRROR_DEPTH - RANGE_ROOM_MARGIN;
+		room->y1 = RANGE_ARENA_Y1 + RANGE_ARENA_WALL_THICKNESS + RANGE_ROOM_MARGIN;
+		room->z0 = 0.0f;
+		room->z1 = RANGE_CEILING;
+	}
+	if (kind == 0)
+	{
+		real_rectangle3d last;
+
+		if (!bench_count)
+			return FALSE;
+		range_bench_bounds(0, area);
+		range_bench_bounds((short)(bench_count - 1), &last);
+		area->x0 = MIN(area->x0, last.x0);
+		/* (the weapons lying on them) */
+		area->z1 += 0.35f;
+		return TRUE;
+	}
+	if (!firing_range.ai_count)
+		return FALSE;
+	{
+		real_point3d first;
+		real_point3d place;
+		short ai;
+
+		range_ai_place(0, &first);
+		area->x0 = area->x1 = first.x;
+		area->y0 = area->y1 = first.y;
+		for (ai = 1; ai < firing_range.ai_count; ai++)
+		{
+			range_ai_place(ai, &place);
+			area->x0 = MIN(area->x0, place.x);
+			area->x1 = MAX(area->x1, place.x);
+			area->y0 = MIN(area->y0, place.y);
+			area->y1 = MAX(area->y1, place.y);
+		}
+		/* (each standing: about a hunter's room) */
+		area->x0 -= 0.7f;
+		area->x1 += 0.7f;
+		area->y0 -= 0.7f;
+		area->y1 += 0.7f;
+		area->z0 = 0.0f;
+		area->z1 = 1.3f;
+	}
+	return TRUE;
+}
+
+/* (the session's: its pictures being taken, action is theirs) */
+boolean profile_pictures_session_active(void);
+
+boolean firing_range_posed(
+	long object_index)
+{
+	short ai;
+
+	if (!firing_range.active || object_index == NONE || !profile_pictures_session_active())
+		return FALSE;
+	for (ai = 0; ai < firing_range.ai_count; ai++)
+	{
+		if (firing_range.ais[ai].unit == object_index)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 char const *firing_range_level_profile(
 	char const *scenario_name)
 {
@@ -2671,7 +2753,8 @@ void firing_range_player_control(
 	/* (near an AI: the HUD names it as the player comes, and action puts it
 	in the arena) */
 	{
-		short near = unit->object.parent_object_index == NONE ? range_ai_near(unit) : NONE;
+		short near = unit->object.parent_object_index == NONE && !profile_pictures_session_active() ?
+			range_ai_near(unit) : NONE;
 		boolean action = TEST_FLAG(control->control_flags, _unit_control_action_bit);
 
 		if (near != NONE && near != firing_range.near_ai)
@@ -2687,7 +2770,7 @@ void firing_range_player_control(
 		/* (on the arena's pad: the HUD says what it does, and action
 		clears the arena) */
 		{
-			boolean on_pad = unit->object.parent_object_index == NONE &&
+			boolean on_pad = unit->object.parent_object_index == NONE && !profile_pictures_session_active() &&
 				fabsf(unit->object.position.x - RANGE_CLEAR_X) < RANGE_CLEAR_HALF_SIZE &&
 				fabsf(unit->object.position.y - RANGE_CLEAR_Y) < RANGE_CLEAR_HALF_SIZE;
 

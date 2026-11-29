@@ -55,6 +55,7 @@ community server's answers.
 #include "tag_injector.h"
 #include "tag_publish.h"
 #include "tag_rebuild.h"
+#include "profile_pictures.h"
 #include "social_menu.h"
 #include "social_sync.h"
 #include "platform_icons.h"
@@ -384,6 +385,8 @@ enum
 	SOCIAL_CARD_SLOT_BOOSTED = 200,
 	SOCIAL_CARD_SLOT_DOWNLOAD = 300,
 	SOCIAL_CARD_SLOT_BACK,
+	/* (its PICTURES, in place of its maps and tags: profile_pictures.c) */
+	SOCIAL_CARD_SLOT_PICTURES,
 
 	/* (the most drawn at once) */
 	SOCIAL_CARD_SLOTS = 48,
@@ -427,6 +430,11 @@ struct social_card_details
 	char owner[SOCIAL_MENU_NAME_SIZE];
 	long revision;
 	long downloads;
+	/* (its published pictures, and whether they are shown in place of its
+	maps and tags) */
+	char pictures[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE];
+	short picture_count;
+	boolean pictures_shown;
 	short map_counts[NUMBER_OF_TAG_REBUILD_MAP_KINDS];
 	char maps[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS][48];
 	short wheres[NUMBER_OF_TAG_REBUILD_MAP_KINDS][SOCIAL_CARD_DETAILS_MAPS];
@@ -3254,6 +3262,14 @@ static boolean card_details_open(
 	snprintf(details->owner, sizeof(details->owner), "%s", owner);
 	details->revision = revision;
 	details->downloads = tag_publish_player_entry_downloads(boosted, index);
+	{
+		char const *hashes[PROFILE_PICTURES_CHOSEN];
+		short picture;
+
+		details->picture_count = tag_publish_player_entry_pictures(boosted, index, hashes);
+		for (picture = 0; picture < details->picture_count; picture++)
+			snprintf(details->pictures[picture], PROFILE_PICTURE_HASH_SIZE, "%s", hashes[picture]);
+	}
 	card_details_plan();
 	if (social_menu.card_focus != SOCIAL_CARD_SLOT_NONE)
 		social_menu.card_focus = SOCIAL_CARD_SLOT_DOWNLOAD;
@@ -3529,6 +3545,61 @@ static void card_details_map_row(
 	campaign_score_panel_text(panel, state, NULL, x0, x1, y, 1.0f, _campaign_score_text_right, &color);
 }
 
+/* (PICTURES) its published pictures, from top to bottom of the panel: one
+or two in a row, three or four two by two, each its shape, downloaded as
+they are drawn (profile_pictures.c) */
+static void card_details_pictures(
+	struct campaign_score_panel const *panel,
+	real left,
+	real right,
+	real top,
+	real bottom)
+{
+	struct social_card_details const *details = &social_menu.card_details;
+	short count = details->picture_count;
+	short columns = (short)(count <= 2 ? count : 2);
+	short rows = (short)(count <= 2 ? 1 : 2);
+	real const gap = SOCIAL_CARD_HALF_GAP;
+	real cell_width = (right - left - gap * (columns - 1)) / columns;
+	real cell_height = (bottom - top - gap * (rows - 1)) / rows;
+	real width = cell_width;
+	real height = width * PROFILE_PICTURE_HEIGHT / PROFILE_PICTURE_WIDTH;
+	real x_start;
+	short index;
+
+	if (count <= 0)
+		return;
+	if (height > cell_height)
+	{
+		height = cell_height;
+		width = height * PROFILE_PICTURE_WIDTH / PROFILE_PICTURE_HEIGHT;
+	}
+	x_start = (left + right) / 2.0f - (width * columns + gap * (columns - 1)) / 2.0f;
+	for (index = 0; index < count; index++)
+	{
+		real x0 = x_start + (width + gap) * (index % columns);
+		real y0 = top + (height + gap) * (index / columns);
+		struct bitmap_data *bitmap = profile_pictures_bitmap(details->id, details->pictures[index]);
+		rectangle2d bounds;
+
+		campaign_score_panel_quad(panel, x0, y0, x0 + width, y0 + height, 0xFF202830UL);
+		if (!bitmap)
+		{
+			real_argb_color color;
+
+			card_color(&color, 0.6f, 0.66f, 0.75f);
+			campaign_score_panel_text(panel, "...", NULL, x0, x0 + width, y0 + height / 2.0f - panel->line_height / 2.0f,
+				1.0f, _campaign_score_text_center, &color);
+			continue;
+		}
+		bounds.x0 = (short)(panel->left + x0 * panel->scale);
+		bounds.y0 = (short)(panel->top + y0 * panel->scale);
+		bounds.x1 = (short)(panel->left + (x0 + width) * panel->scale);
+		bounds.y1 = (short)(panel->top + (y0 + height) * panel->scale);
+		draw_bitmap_in_rect(bitmap, &bounds, NULL, NULL, 0xFFFFFFFFUL, NULL, TRUE);
+	}
+}
+
 /* the details, where the creator profile was: its bottom */
 static real card_details_layout(
 	struct campaign_score_panel const *panel,
@@ -3550,6 +3621,8 @@ static real card_details_layout(
 	short local = card_details_local(&into);
 	short kind;
 	short index;
+	boolean lists;
+	real pictures_top;
 
 	if (draw)
 		card_details_update();
@@ -3583,8 +3656,11 @@ static real card_details_layout(
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
 
-	/* its maps, of each kind */
-	for (kind = 0; draw && kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
+	/* its maps, of each kind; or (PICTURES) its pictures, over them and its
+	tags */
+	lists = draw && !details->pictures_shown;
+	pictures_top = y;
+	for (kind = 0; lists && kind < NUMBER_OF_TAG_REBUILD_MAP_KINDS; kind++)
 	{
 		real const x0 = left + (third + SOCIAL_CARD_HALF_GAP) * kind;
 		real const x1 = x0 + third;
@@ -3616,7 +3692,7 @@ static real card_details_layout(
 				_campaign_score_text_left, &color);
 		}
 	}
-	if (draw)
+	if (lists)
 	{
 		real const bottom = y + row * (SOCIAL_CARD_DETAILS_MAP_LINES + 1);
 		real const gap = SOCIAL_CARD_HALF_GAP / 2.0f;
@@ -3627,12 +3703,12 @@ static real card_details_layout(
 			left + third * 2.0f + SOCIAL_CARD_HALF_GAP + gap + 1.0f, bottom, CAMPAIGN_SCORE_CARD_RULE);
 	}
 	y += row * (SOCIAL_CARD_DETAILS_MAP_LINES + 1) + 2.0f + SOCIAL_CARD_GAP - 4.0f;
-	if (draw)
+	if (lists)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
 
 	/* its tags, of each category (four a row, two rows) */
-	if (draw)
+	if (lists)
 	{
 		real const quarter = (right - left - SOCIAL_CARD_HALF_GAP * 3.0f) / 4.0f;
 		short cell = 0;
@@ -3657,6 +3733,8 @@ static real card_details_layout(
 		}
 	}
 	y += row * 3.0f + 2.0f + SOCIAL_CARD_GAP - 4.0f;
+	if (draw && details->pictures_shown)
+		card_details_pictures(panel, left, right, pictures_top, y - 4.0f);
 	if (draw)
 		campaign_score_panel_quad(panel, left, y, right, y + 1.0f, CAMPAIGN_SCORE_CARD_RULE);
 	y += SOCIAL_CARD_GAP;
@@ -3709,7 +3787,8 @@ static real card_details_layout(
 		short state = tag_rebuild_state();
 		boolean ours = !strcmp(tag_rebuild_id(), details->id);
 		real const width = SOCIAL_CARD_ACTION_WIDTH;
-		real x0 = middle - (width * 2.0f + SOCIAL_CARD_HALF_GAP) / 2.0f;
+		short buttons = details->picture_count ? 3 : 2;
+		real x0 = middle - (width * buttons + SOCIAL_CARD_HALF_GAP * (buttons - 1)) / 2.0f;
 		real const y1 = y + line + 8.0f;
 		char const *label;
 		boolean enabled = FALSE;
@@ -3732,6 +3811,15 @@ static real card_details_layout(
 			label = "DOWNLOAD";
 		card_slot_button(panel, draw, SOCIAL_CARD_SLOT_DOWNLOAD, x0, y, x0 + width, y1, label, enabled);
 		x0 += width + SOCIAL_CARD_HALF_GAP;
+		if (details->picture_count)
+		{
+			char pictures_label[32];
+
+			snprintf(pictures_label, sizeof(pictures_label), details->pictures_shown ? "MAPS AND TAGS" : "PICTURES (%d)",
+				details->picture_count);
+			card_slot_button(panel, draw, SOCIAL_CARD_SLOT_PICTURES, x0, y, x0 + width, y1, pictures_label, TRUE);
+			x0 += width + SOCIAL_CARD_HALF_GAP;
+		}
 		card_slot_button(panel, draw, SOCIAL_CARD_SLOT_BACK, x0, y, x0 + width, y1, "BACK", TRUE);
 		y = y1 + 4.0f;
 	}
@@ -4124,6 +4212,10 @@ static boolean card_press(
 		return card_details_download();
 	case SOCIAL_CARD_SLOT_BACK:
 		return social_menu_card_back();
+	case SOCIAL_CARD_SLOT_PICTURES:
+		social_menu.card_details.pictures_shown = !social_menu.card_details.pictures_shown &&
+			social_menu.card_details.picture_count > 0;
+		return TRUE;
 	}
 	return FALSE;
 }

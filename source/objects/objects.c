@@ -60,6 +60,9 @@ OBJECTS.C
 #include "structures/structure_bsp_definitions.h"
 #include "units/units.h"
 #include "units/bipeds.h" /* port: vehicle riding */
+
+/* port: port/linux/game/firing_range.c */
+boolean firing_range_posed(long object_index);
 /* port: object_bounds_cache.c's */
 void object_bounds_cache_update(long object_index, real_point3d const *center, real radius);
 /* port: port/linux/game/first_person_legs.c's */
@@ -2709,7 +2712,10 @@ void object_compute_node_matrices(
 
 		world_relative = FALSE;
 
-		if (object->object.animation.animation_graph_index!=NONE)
+		/* port: the firing range's AI standing in their model's own pose
+		while a Tag Injector profile's pictures are taken
+		(port/linux/game/firing_range.c's firing_range_posed) */
+		if (object->object.animation.animation_graph_index!=NONE && !firing_range_posed(object_index))
 		{
 			if (object->object.animation.state.index!=NONE)
 			{

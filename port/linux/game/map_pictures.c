@@ -43,6 +43,7 @@ CAPTURE_TIMEOUT_MILLISECONDS.
 #include "custom_edition_maps.h"
 #include "network_replay.h"
 #include "map_pictures.h"
+#include "profile_pictures.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -617,6 +618,10 @@ boolean map_pictures_status(
 int map_pictures_capture_wanted(
 	void)
 {
+	/* (a Tag Injector profile's picture, in the firing range:
+	profile_pictures.c's) */
+	if (profile_pictures_capture_wanted())
+		return TRUE;
 	/* (the first present may show the lines over the screen: the second) */
 	return map_pictures.capturing && ++map_pictures.capture_frames >= 2;
 }
@@ -638,7 +643,10 @@ void map_pictures_capture_take(
 	wchar_t text[96];
 
 	if (!map_pictures.capturing)
+	{
+		profile_pictures_capture_take(pixels, width, height, pitch, bgra);
 		return;
+	}
 	map_pictures.capturing = FALSE;
 	map_pictures.shot_taken = TRUE;
 	if (!pixels || !width || !height)

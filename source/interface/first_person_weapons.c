@@ -2587,6 +2587,14 @@ director's */
 static boolean first_person_weapon_first_person(
 	short local_player_index)
 {
+	/* port: none while a Tag Injector profile's picture is taken in the
+	firing range (port/linux/game/profile_pictures.c) */
+	{
+		extern unsigned char profile_pictures_hiding(void);
+
+		if (profile_pictures_hiding())
+			return FALSE;
+	}
 	if (network_replay_viewing())
 	{
 		return local_player_index==0 && network_replay_viewing_eyes();

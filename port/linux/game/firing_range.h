@@ -39,6 +39,20 @@ boolean firing_range_active(
 char const *firing_range_profile(
 	void);
 
+/* (profile_pictures.c) the part of the range a shot of a kind's frames
+(0: the weapons' benches, 1: the AI's lines), and the room inside its walls;
+FALSE outside the range, or when it has none of that kind */
+boolean firing_range_picture_area(
+	short kind,
+	real_rectangle3d *area,
+	real_rectangle3d *room);
+
+/* objects.c's: whether an object is drawn in its model's own pose, not
+its animation's (an AI standing, while a profile's pictures are taken:
+some animations put it under the floor) */
+boolean firing_range_posed(
+	long object_index);
+
 /* randomizer.c's, as the range's level loads: the profile it plays (its
 folder's name; NULL when the level is not the range), and the weapons and
 actor variants its tags added (tag_injector_tags_load's roots, and their

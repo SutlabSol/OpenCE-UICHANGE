@@ -160,6 +160,7 @@ their handlers open opens.
 #include "map_pictures.h"
 #include "randomizer.h"
 #include "firing_range.h"
+#include "profile_pictures.h"
 #include "tag_multiplayer.h"
 #include "tag_campaign.h"
 #include "tag_preview.h"
@@ -5576,6 +5577,11 @@ menu, whose own back is the main menu's, however many days were looked at
 (each day's screen opened over the one before) */
 #define PLAY_MENU_NAME "pc\\main_menu\\play\\play_screen"
 #define MAIN_MENU_NAME "pc\\main_menu\\main_menu"
+/* the Tag Injector's screen, and where it opens at once back from taking a
+profile's pictures (its folder; tags_screen_reset) */
+#define TAG_INJECTOR_SCREEN_NAME \
+	"pc\\main_menu\\settings_select\\player_setup\\player_profile_edit\\gameplay\\tag_injector\\tag_injector_screen"
+static char tags_pictures_return[128];
 /* (menu_tags.c's: a widget's tag group) */
 #define DAILY_WIDGET_DEFINITION_TAG 'DeLa'
 
@@ -5612,6 +5618,18 @@ void pc_menus_shell_loaded(void)
 	char map_name[CUSTOM_EDITION_MAP_NAME_SIZE];
 	boolean choosing;
 
+	/* (back from taking a Tag Injector profile's pictures in the firing
+	range: the Tag Injector, at its PICTURES; profile_pictures.c) */
+	if (profile_pictures_return_take(tags_pictures_return, sizeof(tags_pictures_return)))
+	{
+		main_menu = tag_loaded(DAILY_WIDGET_DEFINITION_TAG, MAIN_MENU_NAME);
+		if (main_menu == NONE || !ui_widget_load_by_name_or_tag(TAG_INJECTOR_SCREEN_NAME, NONE, NULL, NONE, main_menu,
+			NONE, NONE))
+		{
+			tags_pictures_return[0] = 0;
+		}
+		return;
+	}
 	if (map_pictures_return_take(map_name, sizeof(map_name), &choosing))
 	{
 		long manager_screen = tag_loaded(DAILY_WIDGET_DEFINITION_TAG, MAP_MANAGER_SCREEN_NAME);
@@ -7978,6 +7996,8 @@ enum
 	a profile made again from its maps (tag_rebuild.c) */
 	_tags_list_published,
 	_tags_list_rebuild,
+	/* a profile's PICTURES (profile_pictures.c) */
+	_tags_list_pictures,
 	NUMBER_OF_TAGS_LISTS
 };
 
@@ -8229,6 +8249,61 @@ static void tags_message(char const *text)
 {
 	snprintf(tags_screen.message, sizeof(tags_screen.message), "%s", text ? text : "");
 	tags_screen.message_time = system_milliseconds();
+}
+
+/* ---- a profile's PICTURES (profile_pictures.c): its list's last row, and
+its own list: TAKE PICTURES, each picture taken (A chooses it, up to
+PROFILE_PICTURES_CHOSEN), and DELETE THE OTHERS when some are not chosen; a
+downloaded profile's: its owner's pictures */
+
+/* port_tag_profiles.c's: the visibility it is published with ("" for none) */
+char const *port_tag_profiles_published(long profile, long *revision);
+
+static short tags_pictures_row(void)
+{
+	return !strcmp(port_tag_profiles_origin(tags_screen.profile), "downloaded") ? TAGS_REBUILD_ROW + 1 :
+		TAGS_PUBLISH_ROW + 1;
+}
+
+static boolean tags_pictures_own(void)
+{
+	return tags_screen.profile != NONE && !port_tag_profiles_downloaded(tags_screen.profile);
+}
+
+static short tags_pictures_rows(void)
+{
+	short count;
+
+	if (tags_screen.profile == NONE)
+		return 0;
+	if (!tags_pictures_own())
+		return (short)MAX(1, profile_pictures_server_count(tags_screen.profile));
+	count = profile_pictures_count(tags_screen.profile);
+	return (short)(1 + count + (count > profile_pictures_chosen_count(tags_screen.profile) ? 1 : 0));
+}
+
+/* a row's picture (its index of the profile's: NONE for TAKE PICTURES or
+DELETE THE OTHERS) */
+static short tags_pictures_index(short place)
+{
+	if (!tags_pictures_own())
+		return place < profile_pictures_server_count(tags_screen.profile) ? place : NONE;
+	return place >= 1 && place <= profile_pictures_count(tags_screen.profile) ? (short)(place - 1) : NONE;
+}
+
+/* the hash of a row's picture (NULL: none) */
+static char const *tags_pictures_hash(short place)
+{
+	short index = tags_pictures_index(place);
+	char const *hash = NULL;
+	boolean chosen;
+	boolean old;
+
+	if (index == NONE)
+		return NULL;
+	if (!tags_pictures_own())
+		return profile_pictures_server_hash(tags_screen.profile, index);
+	return profile_pictures_get(tags_screen.profile, index, &hash, &chosen, &old) ? hash : NULL;
 }
 
 /* the profile shown, and the one the maps add to (game.tag_injection_profile) */
@@ -9372,8 +9447,9 @@ static short tags_count(void)
 	case _tags_list_profile_categories:
 		/* (and FIRING RANGE and PUBLISH or BOOST, after them; a downloaded
 		one's REBUILD FROM MAPS) */
-		return !strcmp(port_tag_profiles_origin(tags_screen.profile), "downloaded") ? TAGS_REBUILD_ROW + 1 :
-			TAGS_PUBLISH_ROW + 1;
+		return (short)(tags_pictures_row() + 1);
+	case _tags_list_pictures:
+		return tags_pictures_rows();
 	case _tags_list_published:
 		return tag_publish_player_count(FALSE);
 	case _tags_list_rebuild:
@@ -9651,7 +9727,65 @@ static void tags_row_text(short place, char *name, size_t name_size, char *state
 				tag_rebuild_state() == _tag_rebuild_done ? "VIEW PROFILE" :
 				tag_rebuild_state() == _tag_rebuild_failed ? "BACK" : "CANCEL");
 		break;
+	case _tags_list_pictures:
+	{
+		short index = tags_pictures_index(place);
+
+		if (!tags_pictures_own())
+		{
+			snprintf(name, name_size, "%s", index == NONE ? "NO PICTURES PUBLISHED" : "PICTURE");
+			if (index != NONE)
+				snprintf(name, name_size, "PICTURE %d", index + 1);
+			break;
+		}
+		if (place == 0)
+		{
+			boolean kinds[NUMBER_OF_PROFILE_PICTURES_KINDS];
+			short required = profile_pictures_required(tags_screen.profile, kinds);
+			short chosen = profile_pictures_chosen_count(tags_screen.profile);
+
+			snprintf(name, name_size, "TAKE PICTURES");
+			if (required)
+				snprintf(state, state_size, "%d CHOSEN OF %d", chosen, PROFILE_PICTURES_CHOSEN);
+			else
+				snprintf(state, state_size, "NOTHING TO PICTURE");
+			break;
+		}
+		if (index == NONE)
+		{
+			snprintf(name, name_size, "DELETE THE OTHERS");
+			snprintf(state, state_size, "%d", profile_pictures_count(tags_screen.profile) -
+				profile_pictures_chosen_count(tags_screen.profile));
+			break;
+		}
+		{
+			char const *hash;
+			boolean chosen = FALSE;
+			boolean old = FALSE;
+
+			profile_pictures_get(tags_screen.profile, index, &hash, &chosen, &old);
+			snprintf(name, name_size, "PICTURE %d", index + 1);
+			snprintf(state, state_size, "%s%s%s", chosen ? "CHOSEN" : "", chosen && old ? ", " : "", old ? "OLD" : "");
+		}
+		break;
+	}
 	case _tags_list_profile_categories:
+		if (place == tags_pictures_row())
+		{
+			snprintf(name, name_size, "PICTURES");
+			if (tags_pictures_own())
+			{
+				short chosen = profile_pictures_chosen_count(tags_screen.profile);
+
+				snprintf(state, state_size, "%s", !chosen ? "NONE" : "");
+				if (chosen)
+					snprintf(state, state_size, "%d%s", chosen, profile_pictures_uploaded(tags_screen.profile) ||
+						!port_tag_profiles_published(tags_screen.profile, NULL)[0] ? "" : "  SENDING");
+			}
+			else
+				snprintf(state, state_size, "%d", profile_pictures_server_count(tags_screen.profile));
+			break;
+		}
 		if (place == TAGS_FIRING_RANGE_ROW)
 		{
 			snprintf(name, name_size, "FIRING RANGE");
@@ -10213,10 +10347,59 @@ static void tags_details_text(short place, char *title, size_t title_size, char 
 		tags_profile_details(profile, text, text_size, then);
 		break;
 	}
+	case _tags_list_pictures:
+	{
+		short index = tags_pictures_index(place);
+
+		snprintf(title, title_size, "PICTURES");
+		if (!tags_pictures_own())
+		{
+			snprintf(text, text_size, "%s", index == NONE ? "Its owner published no pictures of it." :
+				"A picture its owner took of it in the firing range.");
+			break;
+		}
+		if (place == 0)
+		{
+			boolean kinds[NUMBER_OF_PROFILE_PICTURES_KINDS];
+			short required = profile_pictures_required(tags_screen.profile, kinds);
+
+			snprintf(text, text_size, "Opens the firing range with this profile and takes the pictures it needs by "
+				"itself: %s. Then USE THESE comes back here, or TAKE MORE lets you walk the range and take your own "
+				"with action.\n \nUp to %d chosen pictures are published with it, so players see what they would "
+				"download.", required == 2 ? "one of its weapons and one of its AI" : kinds[0] ? "one of its weapons" :
+				kinds[1] ? "one of its AI" : "it has no weapons or AI to lay out, so only your own", PROFILE_PICTURES_CHOSEN);
+			break;
+		}
+		if (index == NONE)
+		{
+			snprintf(text, text_size, "Deletes every picture of it that is not chosen.");
+			break;
+		}
+		{
+			char const *hash;
+			boolean chosen = FALSE;
+			boolean old = FALSE;
+
+			profile_pictures_get(tags_screen.profile, index, &hash, &chosen, &old);
+			snprintf(text, text_size, "%s%s\n \nA %s it.", chosen ? "Chosen: published with the profile." :
+				"Not chosen.", old ? " OLD: taken before its tags were added to or taken out." : "",
+				chosen ? "takes it out of the chosen" : "chooses");
+		}
+		break;
+	}
 	case _tags_list_profile_categories:
 	{
 		long count = tags_profile_category_count(place);
 
+		if (place == tags_pictures_row())
+		{
+			snprintf(title, title_size, "PICTURES");
+			snprintf(text, text_size, "%s", tags_pictures_own() ?
+				"Pictures of this profile in the firing range, which players see on your creator profile before "
+				"they download it. Up to 4 are chosen and sent with it when it is published.\n \nA lists them." :
+				"The pictures its owner published of it.\n \nA lists them.");
+			break;
+		}
 		if (place == TAGS_REBUILD_ROW)
 		{
 			snprintf(title, title_size, "REBUILD FROM MAPS");
@@ -10744,6 +10927,7 @@ static boolean tags_screen_reset(boolean opening)
 
 	tag_injector_map_close();
 	tag_preview_dispose();
+	profile_pictures_menu_show(NULL);
 	tags_screen.list = _tags_list_top;
 	tags_screen.tag = NONE;
 	tags_screen.map = NONE;
@@ -10804,6 +10988,24 @@ static boolean tags_screen_reset(boolean opening)
 	tags_screen.profile = port_tag_profiles_find(config_string("game.tag_injection_profile"));
 	if (tags_screen.profile == NONE && port_tag_profiles_count())
 		tags_profile_choose(0);
+	/* (back from taking a profile's pictures: its PICTURES) */
+	if (tags_pictures_return[0])
+	{
+		long profile = port_tag_profiles_find(tags_pictures_return);
+
+		tags_pictures_return[0] = 0;
+		if (profile != NONE)
+		{
+			tags_profile_choose(profile);
+			tags_screen.downloaded = FALSE;
+			tags_screen.chosen[_tags_list_profiles] = tags_listed_place(profile);
+			tags_screen.first[_tags_list_profiles] = (short)MAX(0, tags_screen.chosen[_tags_list_profiles] - (TAG_ROWS - 1));
+			tags_screen.chosen[_tags_list_profile_categories] = tags_pictures_row();
+			tags_screen.first[_tags_list_profile_categories] = (short)MAX(0, tags_pictures_row() - (TAG_ROWS - 1));
+			tags_screen.list = _tags_list_pictures;
+			tags_message("Choose up to 4 with A: they are sent with the profile when it is published.");
+		}
+	}
 	return TRUE;
 }
 
@@ -10828,6 +11030,44 @@ static void tags_list_open(struct widget_instance *list, short shown, short chos
 	tags_screen.first[shown] = (short)MAX(0, chosen - (TAG_ROWS - 1));
 	tags_screen.chosen[shown] = chosen;
 	tags_list_show(list, shown);
+}
+
+/* the firing range opened with the profile shown, played alone from the
+main menu (firing_range.c); with pictures, to take its pictures
+(profile_pictures.c): FALSE, said, when it cannot be */
+static boolean tags_range_start(struct widget_instance *widget, boolean pictures)
+{
+	struct player_profile player;
+	short controller = controller_of(widget);
+
+	if (!main_menu_is_active())
+	{
+		tags_message("The firing range is opened from the main menu's settings.");
+		return FALSE;
+	}
+	if (!campaign_profile(controller, &player))
+		return FALSE;
+	if (pictures && !profile_pictures_session_begin(tags_screen.profile))
+	{
+		tags_message("Only your own profiles' pictures are taken.");
+		return FALSE;
+	}
+	profile_pictures_menu_show(NULL);
+	firing_range_request(port_tag_profiles_folder(tags_screen.profile));
+	campaign_start(firing_range_map_name(), main_get_difficulty(), controller, FALSE);
+	return TRUE;
+}
+
+/* (a profile published, or opened) its PICTURES list opened when it is to
+ask for pictures (profile_pictures_ask: none yet, or its tags changed) */
+static void tags_pictures_ask(struct widget_instance *list)
+{
+	char text[200];
+
+	if (tags_screen.profile == NONE || !profile_pictures_ask(tags_screen.profile, text, sizeof(text)))
+		return;
+	tags_list_open(list, _tags_list_pictures, 0);
+	tags_message(text);
 }
 
 static struct widget_instance *tags_list_of(struct widget_instance *widget)
@@ -10984,6 +11224,8 @@ static boolean tags_choose(struct widget_instance *widget)
 		tags_screen.viewed_from = NONE;
 		ui_play_audio_feedback_sound(SOUND_FORWARD);
 		tags_list_open(list, _tags_list_profile_categories, 0);
+		/* (its tags added to or taken out since its pictures: asked) */
+		tags_pictures_ask(list);
 		break;
 	case _tags_list_published:
 	{
@@ -11032,7 +11274,54 @@ static boolean tags_choose(struct widget_instance *widget)
 			tags_list_show(list, _tags_list_top);
 		}
 		break;
+	case _tags_list_pictures:
+	{
+		short index = tags_pictures_index(place);
+
+		if (!tags_pictures_own())
+		{
+			ui_play_audio_feedback_sound(SOUND_ERROR);
+			break;
+		}
+		if (place == 0)
+		{
+			if (!tags_range_start(widget, TRUE))
+				ui_play_audio_feedback_sound(SOUND_ERROR);
+			else
+				return FALSE;
+			break;
+		}
+		if (index == NONE)
+		{
+			char text[96];
+			short deleted = profile_pictures_delete_unchosen(tags_screen.profile);
+
+			snprintf(text, sizeof(text), "%d picture%s deleted.", deleted, deleted == 1 ? "" : "s");
+			tags_message(text);
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			tags_list_open(list, _tags_list_pictures, 0);
+			break;
+		}
+		if (!profile_pictures_choose(tags_screen.profile, index))
+		{
+			char text[96];
+
+			snprintf(text, sizeof(text), "%d are chosen already: take one out first.", PROFILE_PICTURES_CHOSEN);
+			tags_message(text);
+			ui_play_audio_feedback_sound(SOUND_ERROR);
+			break;
+		}
+		ui_play_audio_feedback_sound(SOUND_CURSOR);
+		tags_screen.shown[0] = 0;
+		break;
+	}
 	case _tags_list_profile_categories:
+		if (place == tags_pictures_row())
+		{
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			tags_list_open(list, _tags_list_pictures, 0);
+			break;
+		}
 		if (place == TAGS_REBUILD_ROW)
 		{
 			if (!tag_rebuild_start(port_tag_profiles_id(tags_screen.profile), tags_screen.profile))
@@ -11052,27 +11341,17 @@ static boolean tags_choose(struct widget_instance *widget)
 
 			ui_play_audio_feedback_sound(done ? SOUND_CURSOR : SOUND_ERROR);
 			tags_screen.shown[0] = 0;
+			tags_pictures_ask(list);
 			break;
 		}
 		/* (the range, played alone from the main menu: firing_range.c) */
 		if (place == TAGS_FIRING_RANGE_ROW)
 		{
-			struct player_profile player;
-			short controller = controller_of(widget);
-
-			if (!main_menu_is_active())
-			{
-				tags_message("The firing range is opened from the main menu's settings.");
-				ui_play_audio_feedback_sound(SOUND_ERROR);
-				break;
-			}
-			if (!campaign_profile(controller, &player))
+			if (!tags_range_start(widget, FALSE))
 			{
 				ui_play_audio_feedback_sound(SOUND_ERROR);
 				break;
 			}
-			firing_range_request(port_tag_profiles_folder(tags_screen.profile));
-			campaign_start(firing_range_map_name(), main_get_difficulty(), controller, FALSE);
 			return FALSE;
 		}
 		if (!tags_profile_category_count(place))
@@ -11507,11 +11786,12 @@ static boolean tags_step(struct widget_instance *widget, short step)
 			tag_rebuild_keep_maps_toggle();
 		return TRUE;
 	case _tags_list_profile_categories:
-		if (place != TAGS_PUBLISH_ROW)
+		if (place != TAGS_PUBLISH_ROW || place == tags_pictures_row())
 			return TRUE;
 		ui_play_audio_feedback_sound((port_tag_profiles_downloaded(tags_screen.profile) ?
 			tag_publish_boost_toggle(tags_screen.profile) : tag_publish_step(tags_screen.profile, step)) ?
 			SOUND_CURSOR : SOUND_ERROR);
+		tags_pictures_ask(tags_list_of(widget));
 		return TRUE;
 	case _tags_list_mp_profile:
 	{
@@ -11589,6 +11869,7 @@ static boolean tags_back(struct widget_instance *widget, boolean *widget_deleted
 		tags_screen.viewed_from = NONE;
 		break;
 	case _tags_list_profile: up = _tags_list_profile_categories; break;
+	case _tags_list_pictures: up = _tags_list_profile_categories; break;
 	case _tags_list_tag: up = _tags_list_profile; break;
 	case _tags_list_snap_points: up = _tags_list_tag; break;
 	case _tags_list_kinds: up = _tags_list_top; break;
@@ -12179,6 +12460,7 @@ static void tags_update(struct widget_instance *list)
 	short *first = &tags_screen.first[tags_screen.list];
 	short *chosen = &tags_screen.chosen[tags_screen.list];
 	boolean previewed;
+	boolean pictured;
 
 	tags_store_step();
 	/* (a profile made or deleted elsewhere, or by this screen; a tag taken
@@ -12278,7 +12560,13 @@ static void tags_update(struct widget_instance *list)
 	profile's) */
 	previewed = count && (tags_screen.list == _tags_list_tags || tags_screen.list == _tags_list_profile ||
 		tags_screen.list == _tags_list_snap_points);
-	if (previewed && tags_screen.list == _tags_list_tags)
+	/* (a profile's PICTURES: the picture chosen there, over the preview;
+	profile_pictures.c) */
+	pictured = count && tags_screen.list == _tags_list_pictures;
+	profile_pictures_menu_show(pictured ? tags_pictures_hash(*chosen) : NULL);
+	if (pictured)
+		tag_preview_none();
+	else if (previewed && tags_screen.list == _tags_list_tags)
 		tag_preview_map_tag(tags_screen.category, *chosen);
 	else if (previewed && tags_screen.list == _tags_list_snap_points)
 		tags_snap_points_preview();
@@ -12294,7 +12582,7 @@ static void tags_update(struct widget_instance *list)
 		char shown[sizeof(tags_screen.shown)];
 		wchar_t wide[MOD_DETAILS_LENGTH];
 		short line = 0;
-		short lines = previewed ? TAG_PREVIEW_DETAILS_LINES : MOD_DETAILS_LINES;
+		short lines = previewed || pictured ? TAG_PREVIEW_DETAILS_LINES : MOD_DETAILS_LINES;
 		struct tag_injector_needs needs;
 		short needs_state;
 

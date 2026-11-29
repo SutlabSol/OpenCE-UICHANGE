@@ -370,6 +370,7 @@ symbols in this file:
 #include "interface/player_ui.h"
 #include "interface/terminal.h"
 #include "network_replay.h" /* port: port/linux/game/network_replay_playback.c */
+#include "profile_pictures.h" /* port: port/linux/game/profile_pictures.c */
 #include "saved games/player_profile.h"
 #include "saved games/game_state.h"
 #include "sound/sound_manager.h"
@@ -3778,6 +3779,13 @@ static void main_game_render(
 				last_local_player_index = 0;
 				window->local_player_index = 0;
 				observer = network_replay_camera();
+			}
+			/* port: a Tag Injector profile's picture being taken in the
+			firing range: the shot's camera (port/linux/game/profile_pictures.c) */
+			else if (window_index == 0 && profile_pictures_camera())
+			{
+				window->local_player_index = last_local_player_index;
+				observer = profile_pictures_camera();
 			}
 			else
 			{

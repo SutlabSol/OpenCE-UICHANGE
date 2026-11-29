@@ -18,6 +18,7 @@
 #include "tag_injector.h"
 #include "tag_publish.h"
 #include "tag_rebuild.h"
+#include "profile_pictures.h"
 #include "../src/community_net.h"
 #include "../src/map_archive.h"
 #include "../src/server_json.h"
@@ -198,6 +199,9 @@ struct rebuild_job
 	long revision;
 	char authors[REBUILD_AUTHORS][24];
 	int author_count;
+	/* its published pictures (profile_pictures.c) */
+	char pictures[PROFILE_PICTURES_CHOSEN][PROFILE_PICTURE_HASH_SIZE];
+	short picture_count;
 	struct rebuild_tag tags[REBUILD_TAGS];
 	short tag_count;
 	struct rebuild_map maps[REBUILD_MAPS];
@@ -350,6 +354,17 @@ static boolean instructions_read(
 				break;
 			server_json_get_string(&document, author, job->authors[job->author_count], sizeof(job->authors[0]));
 			job->author_count++;
+		}
+		authors = server_json_member(&document, profile, "pictures");
+		for (index = 0; authors >= 0 && index < PROFILE_PICTURES_CHOSEN; index++)
+		{
+			int picture = server_json_element(&document, authors, index);
+
+			if (picture < 0)
+				break;
+			if (server_json_get_string(&document, picture, job->pictures[job->picture_count], PROFILE_PICTURE_HASH_SIZE) &&
+				strlen(job->pictures[job->picture_count]) == PROFILE_PICTURE_HASH_LENGTH)
+				job->picture_count++;
 		}
 	}
 	for (index = 0; read && index < REBUILD_TAGS; index++)
@@ -1033,6 +1048,16 @@ static void finish(
 	}
 	port_tag_profiles_scan();
 	rebuild.made = rebuild_target();
+	/* (its published pictures, downloaded for it) */
+	{
+		char const *hashes[PROFILE_PICTURES_CHOSEN];
+		short picture;
+
+		for (picture = 0; picture < job->picture_count; picture++)
+			hashes[picture] = job->pictures[picture];
+		if (job->picture_count && port_tag_profiles_owner_id()[0] && strcmp(job->owner, port_tag_profiles_owner_id()))
+			profile_pictures_server_set(job->id, hashes, job->picture_count);
+	}
 	rebuild.incomplete = made < job->tag_count;
 	rebuild.made_count = made;
 	rebuild.tag_total = job->tag_count;

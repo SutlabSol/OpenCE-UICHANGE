@@ -53,6 +53,9 @@ boolean tag_publish_player_entry(boolean boosted, short index, char const **name
 player's asked for again */
 char const *tag_publish_player_entry_id(boolean boosted, short index);
 long tag_publish_player_entry_downloads(boolean boosted, short index);
+/* ... and its published pictures' hashes (into hashes: PROFILE_PICTURES_CHOSEN
+at most), their count */
+short tag_publish_player_entry_pictures(boolean boosted, short index, char const **hashes);
 void tag_publish_player_refresh(void);
 
 /* another's profile downloaded, told to the server to be counted on it

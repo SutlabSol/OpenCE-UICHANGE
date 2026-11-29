@@ -46,7 +46,11 @@ on-screen touch controls do not show (touch_input.c); cinematic_globals
 first, as touch_game_cinematic_skippable has it */
 int touch_game_playing(void)
 {
-	return cinematic_globals && game_in_progress() && !main_menu_is_active();
+	/* (nor while the firing range's pictures panel is up: its buttons take
+	the taps, profile_pictures.c) */
+	extern unsigned char profile_pictures_panel_shown(void);
+
+	return cinematic_globals && game_in_progress() && !main_menu_is_active() && !profile_pictures_panel_shown();
 }
 
 /* (touch_input.c's TOUCH_BUTTONS and the overlay count 16 buttons) */
