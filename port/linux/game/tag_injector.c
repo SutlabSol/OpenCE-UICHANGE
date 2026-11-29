@@ -163,11 +163,16 @@ enum
 	category */
 	MAXIMUM_TAG_INJECTOR_MAPS = 512 + MCC_MAPS_MAXIMUM,
 	/* the most bytes of bundles' tags a level holds (their pixels, samples
-	and vertices are read from their files), and bundles */
+	and vertices are read from their files: desktops' heaps hold twice
+	what phones', consoles' and browsers' do), and bundles */
+#if defined(HALO_ANDROID) || defined(HALO_SWITCH) || defined(HALO_PS5) || defined(HALO_WEB)
 	MAXIMUM_INJECTED_BYTES = 0x8000000,
+#else
+	MAXIMUM_INJECTED_BYTES = 0x10000000,
+#endif
 	/* the weapons tag_injector_tag_objective remembers */
 	OBJECTIVE_KNOWN_TAGS = 256,
-	MAXIMUM_INJECTED_BUNDLES = 128,
+	MAXIMUM_INJECTED_BUNDLES = 256,
 	/* the most first-person hands a map's globals name */
 	MAXIMUM_MENU_HANDS = 16,
 	/* the tags of a level, as datum indices count them */
@@ -1473,6 +1478,10 @@ static void level_bundles_free(
 	tag_injector_level.bundle_count = 0;
 }
 
+/* a bundle's failure when the level's bytes are full before it: left out,
+not turned off (tag_injector_tags_read) */
+static char const INJECTED_BYTES_FULL[] = "bytes full";
+
 /* opens a profile's bundle and reads and checks its tags; FALSE after
 logging why (what it holds is the caller's to let go: level_bundles_free) */
 static boolean level_bundle_read(
@@ -1502,11 +1511,20 @@ static boolean level_bundle_read(
 		return FALSE;
 	}
 	tags_size = tag_bundle_file_data_offset(header);
-	if (tags_size < sizeof(header) || tags_size > bundle->size || tags_size > MAXIMUM_INJECTED_BYTES - *total)
+	if (tags_size < sizeof(header) || tags_size > bundle->size || tags_size > MAXIMUM_INJECTED_BYTES)
 	{
-		error(_error_silent, "tag injector: %s is not a bundle, or its tags and those before it are past the %d MB "
-			"a level adds", name, MAXIMUM_INJECTED_BYTES >> 20);
+		error(_error_silent, "tag injector: %s is not a bundle, or its tags alone are past the %d MB a level adds",
+			name, MAXIMUM_INJECTED_BYTES >> 20);
 		bundle->failure = tags_size < sizeof(header) || tags_size > bundle->size ? "unreadable" : "too large";
+		return FALSE;
+	}
+	/* (one that fits alone, past what the bundles before it left: left out
+	of this level, and said, but not turned off) */
+	if (tags_size > MAXIMUM_INJECTED_BYTES - *total)
+	{
+		error(_error_silent, "tag injector: %s is left out: its tags and those before it are past the %d MB a "
+			"level adds", name, MAXIMUM_INJECTED_BYTES >> 20);
+		bundle->failure = INJECTED_BYTES_FULL;
 		return FALSE;
 	}
 	bundle->bytes = malloc(tags_size);
@@ -5121,8 +5139,8 @@ static void level_notice_failures(
 	}
 	if (skipped)
 	{
-		snprintf(line, sizeof(line), "%ld Tag Injector tag%s left out: a level adds %d at most", skipped,
-			skipped == 1 ? "" : "s", MAXIMUM_INJECTED_BUNDLES);
+		snprintf(line, sizeof(line), "%ld Tag Injector tag%s left out: a level adds %d (%d MB) at most", skipped,
+			skipped == 1 ? "" : "s", MAXIMUM_INJECTED_BUNDLES, MAXIMUM_INJECTED_BYTES >> 20);
 		/* (the last line, whatever came before) */
 		if (tag_injector_level.notice_lines == TAG_INJECTOR_NOTICE_LINES)
 			tag_injector_level.notice_lines--;
@@ -5412,6 +5430,8 @@ long tag_injector_tags_read(
 				bundle->profile = source;
 				bundle->profile_tag = index;
 				bundle->refused = TRUE;
+				if (bundle->failure == INJECTED_BYTES_FULL)
+					skipped++;
 				continue;
 			}
 			bundle->profile = source;
@@ -5441,7 +5461,7 @@ long tag_injector_tags_read(
 	{
 		struct injected_bundle const *bundle = &tag_injector_level.bundles[bundle_index];
 
-		if (!bundle->refused)
+		if (!bundle->refused || bundle->failure == INJECTED_BYTES_FULL)
 			continue;
 		/* (a bake's are said by the map's objects: forge_3d_mode.c) */
 		if (bundle->profile == profile)

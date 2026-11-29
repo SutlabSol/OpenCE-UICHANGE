@@ -117,7 +117,7 @@ enum
 
 	/* the AI stood east (each once), in columns of so many, and the live
 	ones in the arena at once (the oldest let go for another) */
-	MAXIMUM_RANGE_AIS = 32,
+	MAXIMUM_RANGE_AIS = 96,
 	RANGE_AIS_PER_COLUMN = 4,
 	MAXIMUM_RANGE_FIGHTERS = 8,
 	/* the longest name kept */

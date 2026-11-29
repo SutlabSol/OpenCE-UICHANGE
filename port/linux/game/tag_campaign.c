@@ -79,7 +79,7 @@ enum
 	/* the profile's weapons and AI a level plays at most (randomizer.c's
 	CUSTOM_ROOT_MAX), and the tags a manual choice or a loadout chooses
 	among */
-	MAXIMUM_PROFILE_ROOTS = 128,
+	MAXIMUM_PROFILE_ROOTS = 256,
 	MAXIMUM_CHOICES = 32,
 	/* a choice of the level's own (ORIGINAL) */
 	CHOICE_ORIGINAL = -2,

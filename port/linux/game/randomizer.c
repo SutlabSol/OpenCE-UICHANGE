@@ -114,7 +114,7 @@ void platform_log(char const *format, ...);
 #define WEAPON_MAX 128
 #define PROTECTED_MAX 128
 /* the most weapons and actor variants of the Tag Injector's profile */
-#define CUSTOM_ROOT_MAX 128
+#define CUSTOM_ROOT_MAX 256
 
 /* PLAYER LOADOUT (game.randomizer_loadout): the starting profile's weapons,
 two at random or the two chosen */

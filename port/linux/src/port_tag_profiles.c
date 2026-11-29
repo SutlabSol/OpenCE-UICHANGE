@@ -125,10 +125,11 @@ longest key */
 #define MAXIMUM_EDIT_KEY_LENGTH 48
 /* the most a character takes in profile.toml (\u00XX) */
 #define TOML_CHARACTER_LENGTH 6
-/* the most bundles open at once (a level's), and what their reads go
+/* the most bundles open at once (a level's: tag_injector.c's
+MAXIMUM_INJECTED_BUNDLES, and a few more), and what their reads go
 through on their way into the Xbox's memory, which the renderer watches
 (memory_watch.c: the kernel fails a read into memory it has protected) */
-#define MAXIMUM_OPEN_BUNDLES 128
+#define MAXIMUM_OPEN_BUNDLES 320
 #define READ_BOUNCE_SIZE 0x10000
 /* the shared profiles' folder (of tag_injector), the slot the one opened is
 in, and an archive's magic, most files and largest file */
