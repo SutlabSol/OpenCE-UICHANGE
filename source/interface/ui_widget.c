@@ -4070,6 +4070,16 @@ static void widget_instance_initialize(
 			&bitmap_group_get(definition->background_bitmap.index)->sequences,
 			0,
 			struct bitmap_group_sequence)->bitmap_count;
+		/* port: a picture's frames past its two (normal, focused) that are
+		the same two again in another colour (menu_functions.c's
+		menu_functions_picture_frame_offset): still a two-frame item, the
+		lists lighting its focused frame */
+		{
+			extern short menu_functions_picture_frame_count(struct widget_instance *widget, short count);
+
+			widget->animation.number_of_sprite_frames = menu_functions_picture_frame_count(widget,
+				widget->animation.number_of_sprite_frames);
+		}
 	}
 	if (!widget_globals.dont_load_children_recursive)
 	{
@@ -7661,6 +7671,13 @@ static void widget_instance_render_recursive(
 	of the tag chosen, over its tag_preview widget, drawn as such a picture
 	is (port/linux/game/tag_preview.c) */
 	frame_index = widget->animation.current_frame_index;
+	/* port: a picture's other frames in its place (the main menu's FORGE
+	yellow while a downloaded tag profile has an update: menu_functions.c) */
+	{
+		extern short menu_functions_picture_frame_offset(struct widget_instance *widget);
+
+		frame_index = (short)(frame_index + menu_functions_picture_frame_offset(widget));
+	}
 	/* port: MCC display indices never enter the CE provider. A failed MCC
 	 * preview retains the existing unknown frame in every menu style. */
 	mcc_picture_index = mcc_menu_preview_index(definition->background_bitmap.index, frame_index);

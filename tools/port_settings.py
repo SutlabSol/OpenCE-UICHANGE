@@ -6485,12 +6485,20 @@ def redraw_letters(redraws: Path) -> dict:
     return letters
 
 
+# the items with yellow frames too (2 and 3: menu_functions.c's
+# menu_functions_picture_frame_offset, while a downloaded tag profile has an
+# update), and the yellow (the Social hint's while friend requests wait)
+MENU_ITEMS_ALERTED = {"FORGE", "TAG INJECTOR"}
+MENU_ITEM_ALERT = "#ffc72c"
+
+
 def menu_item_frames(text: str, redraws: Path, width: int = 256, disabled: bool = False) -> list:
     """the frames (svg, width, height) of a main menu item of the port's: its
     text in the redraws' own letters (redraw_letters), spaced, placed and
     coloured as their items are, dim, then white with their blue glow; a
     wider one (DAILY CHALLENGE's) as wide as `width`, about the same middle;
-    one not yet there (disabled), its one frame grey"""
+    one not yet there (disabled), its one frame grey; one of
+    MENU_ITEMS_ALERTED, the two again in yellow"""
     from fontTools.pens.boundsPen import BoundsPen
     from fontTools.svgLib.path import parse_path
 
@@ -6527,7 +6535,11 @@ def menu_item_frames(text: str, redraws: Path, width: int = 256, disabled: bool 
             '  <g fill="#2895ff" stroke="#2895ff" stroke-width="6.3" stroke-linejoin="round" opacity="0.650" '
             'filter="url(#glow)">', *[f"    {use}" for use in uses], "  </g>",
             '  <g id="text" fill="#fff">', *[f"    {use}" for use in uses], "  </g>", "</svg>", ""]
-    return [("\n".join(dim), width, 64), ("\n".join(glow), width, 64)]
+    frames = [("\n".join(dim), width, 64), ("\n".join(glow), width, 64)]
+    if text in MENU_ITEMS_ALERTED:
+        frames += [(svg.replace("#2895ff", MENU_ITEM_ALERT).replace("blue", "yellow"), width, 64)
+                   for svg, _, _ in frames]
+    return frames
 
 
 def mod_status_frames(icons: Path, size: int = 24) -> list:

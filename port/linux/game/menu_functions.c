@@ -9639,9 +9639,47 @@ static short tag_row_place(struct widget_instance *row)
 	return place >= 0 && place < tags_count() ? place : NONE;
 }
 
+/* whether a downloaded profile has an update its owner published (as
+friend requests do the Social hint, FORGE, TAG INJECTOR, DOWNLOADED
+PROFILES and the profile's row are yellow until it is downloaded) */
+static boolean tags_updates_waiting(void)
+{
+	long profile;
+
+	for (profile = 0; profile < port_tag_profiles_count(); profile++)
+	{
+		if (port_tag_profiles_downloaded(profile) && port_tag_profiles_update_revision(profile))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* ui_widget.c: the frame added to a picture's (the main menu's FORGE and
+FORGE's TAG INJECTOR: their yellow frames, 2 and 3, while a downloaded
+profile has an update) */
+static boolean picture_alerted(struct widget_instance *widget)
+{
+	return widget->name && (!strcmp(widget->name, "main_menu_item_forge") ||
+		!strcmp(widget->name, "forge_item_tag_injector"));
+}
+
+short menu_functions_picture_frame_offset(struct widget_instance *widget)
+{
+	return picture_alerted(widget) && widget->animation.number_of_sprite_frames == 2 &&
+		tags_updates_waiting() ? 2 : 0;
+}
+
+/* ... and such a picture's four frames counted as its two, so the lists
+light its focused one (they do only two-frame items') */
+short menu_functions_picture_frame_count(struct widget_instance *widget, short count)
+{
+	return picture_alerted(widget) && count == 4 ? 2 : count;
+}
+
 /* whether a row is of what failed to load in the level last loaded: TAG
 PROFILES (any profile's tag), a profile (any of its tags), a profile's kind
-of tags (any of them) or a profile's tag; its name and state are drawn
+of tags (any of them) or a profile's tag; or (DOWNLOADED PROFILES, a
+downloaded profile) one with an update. Its name and state are drawn
 yellow (pc_menu_text_color) */
 static boolean tags_row_failed(short place)
 {
@@ -9650,6 +9688,8 @@ static boolean tags_row_failed(short place)
 	switch (tags_screen.list)
 	{
 	case _tags_list_top:
+		if (place == _tags_top_downloaded && tags_updates_waiting())
+			return TRUE;
 		if (place != _tags_top_profiles && place != _tags_top_downloaded)
 			return FALSE;
 		for (profile = 0; profile < port_tag_profiles_count(); profile++)
@@ -9660,7 +9700,9 @@ static boolean tags_row_failed(short place)
 		}
 		return FALSE;
 	case _tags_list_profiles:
-		return tags_listed_profile(place) != NONE && tags_profile_failed(tags_listed_profile(place), 0);
+		return tags_listed_profile(place) != NONE && (tags_profile_failed(tags_listed_profile(place), 0) ||
+			(port_tag_profiles_downloaded(tags_listed_profile(place)) &&
+			port_tag_profiles_update_revision(tags_listed_profile(place))));
 	case _tags_list_profile_categories:
 		return place < NUMBER_OF_TAG_INJECTOR_CATEGORIES && tag_injector_category_group(place) &&
 			tags_profile_failed(tags_screen.profile, tag_injector_category_group(place));

@@ -672,8 +672,10 @@ static void publish_answered(
 				char text[160];
 
 				publish.said_hash = said;
-				snprintf(text, sizeof(text), "%d downloaded tag profile%s %s an update: DOWNLOADED PROFILES says which.",
-					newer, newer == 1 ? "" : "s", newer == 1 ? "has" : "have");
+				/* (FORGE, TAG INJECTOR and DOWNLOADED PROFILES shown yellow lead
+				to it: menu_functions.c's tags_updates_waiting) */
+				snprintf(text, sizeof(text), "%d downloaded tag profile%s %s an update", newer, newer == 1 ? "" : "s",
+					newer == 1 ? "has" : "have");
 				social_chat_notice_text(text);
 			}
 		}
