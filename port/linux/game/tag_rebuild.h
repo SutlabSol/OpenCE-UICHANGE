@@ -138,4 +138,9 @@ interface.c draws it over everything, as tag_pack.c's */
 boolean tag_rebuild_checklist_shown(void);
 void tag_rebuild_draw(void);
 
+/* whose multiplayer and campaign rules come with the next tag_rebuild_start,
+besides its owner's (a creator profile's player: their code) */
+void tag_rebuild_rules_by(char const *code);
+/* how many multiplayer and campaign rules come with it (planned) */
+short tag_rebuild_rules_count(void);
 #endif

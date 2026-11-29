@@ -90,4 +90,17 @@ long port_tag_campaign_profiles_import(const char *path, const char *suffix, con
 or campaign.toml), into `value`; 0 when it has none */
 int port_tag_profile_file_option(const char *path, const char *key, char *value, unsigned long size);
 
+/* ---------- published rules (tag_publish.c, tag_rebuild.c): campaign 0 a
+multiplayer profile, 1 a campaign one */
+/* its file's text as it is published (malloc'd, the caller frees it; NULL
+for none): without this install's own settings (its tag profile's folder,
+share_id, share_revision, share_sent, source) */
+char *port_tag_rules_text(int campaign, long profile);
+/* the profile whose setting `key` is `value`, or -1 */
+long port_tag_rules_find(int campaign, const char *key, const char *value);
+/* published rules (their text) made a profile playing the tag profile of
+the folder `profile`: own, the player's own (share_id), else downloaded
+(source); one of those rules already here written over. Its index, or -1 */
+long port_tag_rules_import(int campaign, const char *text, const char *profile, const char *rules_id, long revision,
+	int own);
 #endif

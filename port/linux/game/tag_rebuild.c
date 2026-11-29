@@ -23,6 +23,7 @@
 #include "../src/map_archive.h"
 #include "../src/server_json.h"
 #include "../src/steam_downloads.h"
+#include "../src/port_tag_mp_profiles.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,6 +79,10 @@ enum
 	/* the checklist kept up this long once done: every tag made, or not */
 	REBUILD_SHOWN_DONE_MILLISECONDS = 3500,
 	REBUILD_SHOWN_PARTIAL_MILLISECONDS = 9000,
+	/* the multiplayer and campaign rules that come with it, and the most of
+	a rules' text (the server's) */
+	REBUILD_RULES = 16,
+	REBUILD_RULES_TEXT = 64 * 1024,
 };
 
 /* what a checklist row is: a map downloaded from the archive, a Workshop
@@ -196,6 +201,18 @@ struct rebuild_edit
 	double value;
 };
 
+/* a multiplayer or campaign profile's rules published linked to it
+(port_tag_mp_profiles.c makes them a profile playing it) */
+struct rebuild_rules
+{
+	char id[40];
+	boolean campaign;
+	char owner[24];
+	long revision;
+	/* (malloc'd: rebuild_release frees it) */
+	char *text;
+};
+
 struct rebuild_job
 {
 	char id[40];
@@ -213,6 +230,8 @@ struct rebuild_job
 	short map_count;
 	struct rebuild_edit edits[REBUILD_EDITS];
 	short edit_count;
+	struct rebuild_rules rules[REBUILD_RULES];
+	short rules_count;
 	char answer[REBUILD_ANSWER_BYTES];
 };
 
@@ -250,7 +269,13 @@ static struct
 	char title[64];
 	short made_count;
 	short tag_total;
+	/* (its multiplayer and campaign rules made profiles of) */
+	short rules_made;
 } rebuild = { _tag_rebuild_idle, NULL, 0, "", FALSE, TRUE, 0, 0, "", NONE };
+
+/* whose multiplayer and campaign rules come with the next one asked for, besides
+its owner's (a creator profile's player: tag_rebuild_rules_by) */
+static char rules_by[24];
 
 /* ---------- private code */
 
@@ -262,7 +287,16 @@ static void rebuild_release(
 	rebuild.ticket = 0;
 	/* (the game's free refuses NULL: cseries.h's match_free) */
 	if (rebuild.job)
+	{
+		short index;
+
+		for (index = 0; index < rebuild.job->rules_count; index++)
+		{
+			if (rebuild.job->rules[index].text)
+				free(rebuild.job->rules[index].text);
+		}
 		free(rebuild.job);
+	}
 	rebuild.job = NULL;
 }
 
@@ -389,6 +423,37 @@ static boolean instructions_read(
 			if (server_json_get_string(&document, picture, job->pictures[job->picture_count], PROFILE_PICTURE_HASH_SIZE) &&
 				strlen(job->pictures[job->picture_count]) == PROFILE_PICTURE_HASH_LENGTH)
 				job->picture_count++;
+		}
+		/* (the multiplayer and campaign rules that come with it) */
+		authors = server_json_member(&document, profile, "rules");
+		for (index = 0; authors >= 0 && index < REBUILD_RULES; index++)
+		{
+			int entry = server_json_element(&document, authors, index);
+			struct rebuild_rules *rules = &job->rules[job->rules_count];
+			char kind[16] = "";
+			double number = 0;
+			char *text;
+
+			if (entry < 0)
+				break;
+			csmemset(rules, 0, sizeof(*rules));
+			text_of(&document, entry, "id", rules->id, sizeof(rules->id));
+			text_of(&document, entry, "kind", kind, sizeof(kind));
+			text_of(&document, entry, "owner", rules->owner, sizeof(rules->owner));
+			server_json_get_number(&document, server_json_member(&document, entry, "revision"), &number);
+			rules->revision = (long)number;
+			rules->campaign = !strcmp(kind, "campaign");
+			text = malloc(REBUILD_RULES_TEXT + 1);
+			if (!text || strlen(rules->id) != 32 || (!rules->campaign && strcmp(kind, "multiplayer")) ||
+				!server_json_get_string(&document, server_json_member(&document, entry, "text"), text,
+					REBUILD_RULES_TEXT + 1) || !text[0])
+			{
+				if (text)
+					free(text);
+				continue;
+			}
+			rules->text = text;
+			job->rules_count++;
 		}
 	}
 	for (index = 0; read && index < REBUILD_TAGS; index++)
@@ -1164,6 +1229,31 @@ static void finish(
 		else if (job->picture_count && rebuild.made != NONE)
 			profile_pictures_adopt(rebuild.made, hashes, job->picture_count);
 	}
+	/* (its multiplayer and campaign rules, profiles playing it: the player's
+	own made theirs again, as published) */
+	{
+		short index;
+		short rules_made = 0;
+
+		for (index = 0; rebuild.made != NONE && index < job->rules_count; index++)
+		{
+			struct rebuild_rules const *rules = &job->rules[index];
+			boolean own = port_tag_profiles_owner_id()[0] && !strcmp(rules->owner, port_tag_profiles_owner_id());
+			long made_rules = port_tag_rules_import(rules->campaign, rules->text, port_tag_profiles_folder(rebuild.made),
+				rules->id, rules->revision, own);
+
+			if (made_rules == NONE)
+			{
+				error(_error_silent, "tag rebuild: the %s rules %s could not be made", rules->campaign ? "campaign" :
+					"multiplayer", rules->id);
+				continue;
+			}
+			if (own)
+				tag_publish_rules_mark_sent(rules->campaign, made_rules);
+			rules_made++;
+		}
+		rebuild.rules_made = rules_made;
+	}
 	rebuild.incomplete = made < job->tag_count;
 	rebuild.made_count = made;
 	rebuild.tag_total = job->tag_count;
@@ -1195,7 +1285,8 @@ boolean tag_rebuild_start(
 		return FALSE;
 	csmemset(rebuild.job, 0, sizeof(*rebuild.job));
 	snprintf(rebuild.job->id, sizeof(rebuild.job->id), "%s", id);
-	snprintf(url, sizeof(url), "%s/tag-profiles/%s", server, id);
+	snprintf(url, sizeof(url), "%s/tag-profiles/%s%s%s", server, id, rules_by[0] ? "?rulesBy=" : "", rules_by);
+	rules_by[0] = 0;
 	rebuild.ticket = community_net_get(url, NULL, REBUILD_ANSWER_BYTES);
 	if (!rebuild.ticket)
 	{
@@ -2238,6 +2329,9 @@ void tag_rebuild_draw(
 		else if (rebuild.incomplete)
 			snprintf(text, sizeof(text), "%d of its %d tags made: the rest's maps could not be had.", rebuild.made_count,
 				rebuild.tag_total);
+		else if (rebuild.rules_made)
+			snprintf(text, sizeof(text), "All of its %d tags made, and %d multiplayer or campaign profile%s with it.",
+				rebuild.tag_total, rebuild.rules_made, rebuild.rules_made == 1 ? "" : "s");
 		else
 			snprintf(text, sizeof(text), "All of its %d tags made: TAG INJECTOR's DOWNLOADED PROFILES has it.",
 				rebuild.tag_total);
@@ -2335,4 +2429,31 @@ void tag_rebuild_draw(
 		snprintf(text, sizeof(text), "%d of %d shown", shown, order_count);
 		checklist_text(font_index, scale, &bounds, &grey, 0, text);
 	}
+}
+
+void tag_rebuild_rules_by(
+	char const *code)
+{
+	snprintf(rules_by, sizeof(rules_by), "%s", code ? code : "");
+	/* (a code or public id: letters, digits and dashes alone, in the URL) */
+	{
+		short index;
+
+		for (index = 0; rules_by[index]; index++)
+		{
+			char c = rules_by[index];
+
+			if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-'))
+			{
+				rules_by[0] = 0;
+				break;
+			}
+		}
+	}
+}
+
+short tag_rebuild_rules_count(
+	void)
+{
+	return rebuild.job && rebuild.state >= _tag_rebuild_planning ? rebuild.job->rules_count : 0;
 }

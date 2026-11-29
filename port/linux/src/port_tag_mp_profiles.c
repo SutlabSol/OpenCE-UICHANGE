@@ -72,7 +72,7 @@ given, but for its control characters.
 #define MAXIMUM_MANUAL_ENTRIES 1024
 #define MAXIMUM_FILE_LENGTH 64
 #define MAXIMUM_NAME_LENGTH 64
-#define MAXIMUM_OPTIONS 20
+#define MAXIMUM_OPTIONS 24
 #define MAXIMUM_VALUE_LENGTH 256
 #define MAXIMUM_PATH_LENGTH 1024
 #define TOML_CHARACTER_LENGTH 6
@@ -118,16 +118,23 @@ struct profile_kind
 
 /* ---------- globals */
 
+/* (a profile's publishing, tag_publish.c's: its id on the community server,
+the revision it said, the fingerprint of the rules sent (port_tag_rules_text),
+and, of one downloaded, the id of the rules it came from. None of them is
+sent: port_tag_rules_text leaves them out, and its tag profile's folder) */
+#define SHARE_KEYS "share_id", "share_revision", "share_sent", "source"
+static char const *const unshared_keys[] = { "profile", "share_id", "share_revision", "share_sent", "source" };
+
 /* (and the players' bipeds, hands and movement, team by team: Forge's map
 settings play them, port/forge/src/forge_map_settings.c) */
 static char const *const mp_option_keys[] = { "profile", "rotation", "replace", "loadout", "primary", "secondary",
 	"biped_red", "hands_red", "movement_red", "biped_blue", "hands_blue", "movement_blue",
-	"biped_ffa", "hands_ffa", "movement_ffa", "link_red", "link_blue", "link_ffa" };
+	"biped_ffa", "hands_ffa", "movement_ffa", "link_red", "link_blue", "link_ffa", SHARE_KEYS };
 static char const *const mp_defaults[] = { "rotation", "add", "replace", "random", "loadout", "map", NULL };
 static char const *const mp_sections[] = { "manual" };
 static char const *const campaign_option_keys[] =
 	{ "profile", "weapon_rotation", "weapon_replace", "enemy_rotation", "enemy_replace",
-	"player_biped", "player_hands", "player_movement" };
+	"player_biped", "player_hands", "player_movement", SHARE_KEYS };
 static char const *const campaign_defaults[] =
 	{ "weapon_rotation", "add", "weapon_replace", "random", "enemy_rotation", "add", "enemy_replace", "random", NULL };
 static char const *const campaign_sections[] = { "weapons", "enemies", "loadout" };
@@ -364,16 +371,16 @@ static int entry_is(const struct manual_entry *entry, short section, const char 
 }
 
 /* reads a profile's file (its name without .toml); 0 when it is not one */
+static int profile_parse(const struct profile_kind *kind, struct mp_profile *profile, const char *text, size_t size,
+	const char *path);
+
 static int profile_read(const struct profile_kind *kind, struct mp_profile *profile, const char *folder,
 	const char *file)
 {
 	char path[MAXIMUM_PATH_LENGTH];
 	size_t size = 0;
 	char *text;
-	toml_result_t result;
-	toml_datum_t value;
-	size_t option;
-	size_t section;
+	int read;
 
 	memset(profile, 0, sizeof(*profile));
 	text_copy(profile->file, sizeof(profile->file), file);
@@ -382,8 +389,22 @@ static int profile_read(const struct profile_kind *kind, struct mp_profile *prof
 	text = config_file_read(path, &size);
 	if (!text)
 		return 0;
-	result = toml_parse(text, (int)size);
+	read = profile_parse(kind, profile, text, size, path);
 	free(text);
+	return read;
+}
+
+/* a profile's settings and tables read from its file's text (path, for the
+log), into one whose file and name are set */
+static int profile_parse(const struct profile_kind *kind, struct mp_profile *profile, const char *text, size_t size,
+	const char *path)
+{
+	toml_result_t result;
+	toml_datum_t value;
+	size_t option;
+	size_t section;
+
+	result = toml_parse(text, (int)size);
 	if (!result.ok)
 	{
 		platform_log("tag injector: %s: %s; it is not a %s profile", path, result.errmsg, kind->what);
@@ -425,26 +446,38 @@ static int profile_read(const struct profile_kind *kind, struct mp_profile *prof
 	return 1;
 }
 
-static int profile_write(const struct profile_kind *kind, const struct mp_profile *profile)
+static int key_unshared(const char *key)
+{
+	size_t index;
+
+	for (index = 0; index < sizeof(unshared_keys) / sizeof(unshared_keys[0]); index++)
+	{
+		if (!strcmp(unshared_keys[index], key))
+			return 1;
+	}
+	return 0;
+}
+
+/* a profile's file's text (malloc'd; NULL when there is no room): shared,
+without the settings of this install's alone (unshared_keys) */
+static char *profile_text(const struct profile_kind *kind, const struct mp_profile *profile, int shared)
 {
 	size_t capacity = 1024 + (kind->option_count + (size_t)profile->manual_count * 2) *
 		(MAXIMUM_VALUE_LENGTH * TOML_CHARACTER_LENGTH + 16);
-	char folder[MAXIMUM_PATH_LENGTH];
-	char path[MAXIMUM_PATH_LENGTH];
 	char *text = malloc(capacity);
 	size_t option;
 	size_t section;
 	long index;
-	int written;
-	FILE *stream;
 
 	if (!text)
-		return 0;
+		return NULL;
 	snprintf(text, capacity, "# a Tag Injector %s profile (Settings > Gameplay > Tag Injector)\nname = \"", kind->what);
 	toml_string_append(text, capacity, profile->name);
 	snprintf(text + strlen(text), capacity - strlen(text), "\"\n");
 	for (option = 0; option < kind->option_count; option++)
 	{
+		if (shared && key_unshared(kind->option_keys[option]))
+			continue;
 		snprintf(text + strlen(text), capacity - strlen(text), "%s = \"", kind->option_keys[option]);
 		toml_string_append(text, capacity, profile->options[option]);
 		snprintf(text + strlen(text), capacity - strlen(text), "\"\n");
@@ -490,6 +523,19 @@ static int profile_write(const struct profile_kind *kind, const struct mp_profil
 			snprintf(text + strlen(text), capacity - strlen(text), "]\n");
 		}
 	}
+	return text;
+}
+
+static int profile_write(const struct profile_kind *kind, const struct mp_profile *profile)
+{
+	char folder[MAXIMUM_PATH_LENGTH];
+	char path[MAXIMUM_PATH_LENGTH];
+	char *text = profile_text(kind, profile, 0);
+	int written;
+	FILE *stream;
+
+	if (!text)
+		return 0;
 	/* (the tag_injector folder first, which a profile may not have made yet) */
 	snprintf(folder, sizeof(folder), "%s/tag_injector", platform_data_root());
 	posix_make_directory(folder);
@@ -1018,4 +1064,87 @@ void port_tag_campaign_profiles_path(long profile, char *path, unsigned long siz
 long port_tag_campaign_profiles_import(const char *path, const char *suffix, const char *profile)
 {
 	return kind_import(&campaign_kind, path, suffix, profile);
+}
+
+/* ---------- published rules (tag_publish.c, tag_rebuild.c) */
+
+static struct profile_kind *rules_kind(int campaign)
+{
+	return campaign ? &campaign_kind : &mp_kind;
+}
+
+char *port_tag_rules_text(int campaign, long profile)
+{
+	struct mp_profile *found = profile_get(rules_kind(campaign), profile);
+
+	return found ? profile_text(rules_kind(campaign), found, 1) : NULL;
+}
+
+long port_tag_rules_find(int campaign, const char *key, const char *value)
+{
+	struct profile_kind *kind = rules_kind(campaign);
+	int option = option_index(kind, key);
+	long index;
+
+	for (index = 0; option >= 0 && value && value[0] && index < kind->count; index++)
+	{
+		if (!strcmp(kind->profiles[index].options[option], value))
+			return index;
+	}
+	return -1;
+}
+
+long port_tag_rules_import(int campaign, const char *text, const char *profile, const char *rules_id, long revision,
+	int own)
+{
+	struct profile_kind *kind = rules_kind(campaign);
+	struct mp_profile read;
+	char base[MAXIMUM_FILE_LENGTH - 8];
+	char digits[24];
+	char file[MAXIMUM_FILE_LENGTH];
+	long kept;
+
+	if (!text || !profile || !rules_id || !rules_id[0])
+		return -1;
+	kind_scan(kind);
+	memset(&read, 0, sizeof(read));
+	if (!profile_parse(kind, &read, text, strlen(text), rules_id))
+		return -1;
+	if (!read.name[0])
+		text_copy(read.name, sizeof(read.name), "Downloaded");
+	/* (this install's settings: the tag profile it plays here, and where it
+	came from: the player's own, published from another install, keeps
+	being theirs to send again) */
+	value_copy(read.options[option_index(kind, "profile")], MAXIMUM_VALUE_LENGTH, profile);
+	snprintf(digits, sizeof(digits), "%ld", revision);
+	value_copy(read.options[option_index(kind, own ? "share_id" : "source")], MAXIMUM_VALUE_LENGTH, rules_id);
+	value_copy(read.options[option_index(kind, "share_revision")], MAXIMUM_VALUE_LENGTH, own ? digits : "");
+	/* (the fingerprint of what was sent: the caller's, tag_publish_rules_sent) */
+	value_copy(read.options[option_index(kind, "share_sent")], MAXIMUM_VALUE_LENGTH, "");
+	/* (one downloaded from it before: its file written over) */
+	kept = port_tag_rules_find(campaign, own ? "share_id" : "source", rules_id);
+	if (kept >= 0)
+		text_copy(read.file, sizeof(read.file), kind->profiles[kept].file);
+	else
+	{
+		snprintf(base, sizeof(base), "%s", read.name);
+		if (!file_name_clean(base))
+			snprintf(base, sizeof(base), "downloaded");
+		if (!file_choose(kind, &read, base))
+		{
+			profile_dispose(&read);
+			return -1;
+		}
+	}
+	if (!profile_write(kind, &read))
+	{
+		profile_dispose(&read);
+		return -1;
+	}
+	snprintf(file, sizeof(file), "%s", read.file);
+	platform_log("tag injector: the %s profile %s downloaded (rules %s, revision %ld), playing %s", kind->what,
+		read.name, rules_id, revision, profile);
+	profile_dispose(&read);
+	kind_scan(kind);
+	return kind_find(kind, file);
 }

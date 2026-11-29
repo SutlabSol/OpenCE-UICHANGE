@@ -11,8 +11,10 @@
 #include "profile_pictures.h"
 #include "../src/community_net.h"
 #include "../src/server_json.h"
+#include "../src/port_tag_mp_profiles.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* port/linux/src/port_tag_profiles.c's (port_tag_profiles.h) */
@@ -21,6 +23,9 @@ char const *port_tag_profiles_name(long profile);
 char const *port_tag_profiles_id(long profile);
 char const *port_tag_profiles_owner(long profile);
 char const *port_tag_profiles_owner_id(void);
+long port_tag_profiles_find(char const *folder);
+char const *port_tag_profiles_folder(long profile);
+void port_tag_meta_random_digits(char *digits, int count);
 long port_tag_profiles_revision(long profile);
 char const *port_tag_profiles_origin(long profile);
 int port_tag_profiles_unreliable(long profile);
@@ -79,6 +84,16 @@ enum
 	_ask_raise,
 	/* (players' names by public id: owners and authors shown) */
 	_ask_names,
+	/* (a multiplayer or campaign profile's rules published, or taken down) */
+	_ask_rules,
+	_ask_rules_withdraw,
+};
+
+/* the multiplayer and campaign profiles' rules waiting to be sent or taken
+down (by their share_id) */
+enum
+{
+	PUBLISH_RULES_QUEUED = 16,
 };
 
 /* the names of players known by public id (a profile's owner and authors
@@ -163,6 +178,18 @@ static struct
 	} names[PUBLISH_NAMES];
 	short name_count;
 	unsigned long names_failed_at;
+	/* the rules to send (or take down), and the one asked about: whose, and
+	the fingerprint of the text sent */
+	struct
+	{
+		boolean campaign;
+		boolean withdraw;
+		char id[40];
+	} rules[PUBLISH_RULES_QUEUED];
+	short rules_count;
+	boolean rules_campaign;
+	char rules_sent[20];
+	unsigned long rules_failed_at;
 	/* the newest revisions said already, so each is said once */
 	unsigned long said_hash;
 	char answer[COMMUNITY_NET_ANSWER_MAXIMUM];
@@ -322,6 +349,153 @@ static boolean publish_body(
 	return !json->failed;
 }
 
+/* ---- a multiplayer or campaign profile's rules (port_tag_mp_profiles.c) */
+
+static char const *rules_option(
+	boolean campaign,
+	long rules,
+	char const *key)
+{
+	return campaign ? port_tag_campaign_profiles_option(rules, key) : port_tag_mp_profiles_option(rules, key);
+}
+
+static boolean rules_set(
+	boolean campaign,
+	long rules,
+	char const *key,
+	char const *value)
+{
+	return (campaign ? port_tag_campaign_profiles_set_option(rules, key, value) :
+		port_tag_mp_profiles_set_option(rules, key, value)) != 0;
+}
+
+/* the text it is published with and its fingerprint (FNV-1a, 16 digits):
+FALSE when it cannot be made */
+static boolean rules_fingerprint(
+	boolean campaign,
+	long rules,
+	char *digits,
+	size_t size)
+{
+	char *text = port_tag_rules_text(campaign, rules);
+	unsigned long long hash = 1469598103934665603ULL;
+	char const *at;
+
+	if (!text)
+		return FALSE;
+	for (at = text; *at; at++)
+		hash = (hash ^ (unsigned char)*at) * 1099511628211ULL;
+	free(text);
+	snprintf(digits, size, "%016llx", hash);
+	return TRUE;
+}
+
+/* its tag profile, here (NONE: none), and the id it is published by ("":
+it cannot be published: an OLD FORMAT one, or another's not downloaded) */
+static long rules_base(
+	boolean campaign,
+	long rules,
+	char const **id)
+{
+	long base = port_tag_profiles_find(rules_option(campaign, rules, "profile"));
+
+	*id = "";
+	if (base == NONE)
+		return NONE;
+	if (tag_publish_allowed(base) || (port_tag_profiles_downloaded(base) &&
+		!strcmp(port_tag_profiles_origin(base), "downloaded")))
+		*id = port_tag_profiles_id(base);
+	return base;
+}
+
+static short rules_queued(
+	char const *id)
+{
+	short index;
+
+	for (index = 0; id && id[0] && index < publish.rules_count; index++)
+	{
+		if (!strcmp(publish.rules[index].id, id))
+			return index;
+	}
+	return NONE;
+}
+
+static void rules_dequeue(
+	void)
+{
+	publish.rules_count--;
+	memmove(&publish.rules[0], &publish.rules[1], publish.rules_count * sizeof(publish.rules[0]));
+}
+
+/* the first rules of the queue sent (TRUE: asked, or let go); FALSE while
+they wait for their tag profile to be published first */
+static boolean rules_next(
+	void)
+{
+	struct server_json json;
+	char path[96];
+	char const *base_id;
+	boolean campaign = publish.rules[0].campaign;
+	long rules = port_tag_rules_find(campaign, "share_id", publish.rules[0].id);
+	long base;
+	char *text;
+
+	snprintf(publish.id, sizeof(publish.id), "%s", publish.rules[0].id);
+	publish.rules_campaign = campaign;
+	if (publish.rules[0].withdraw)
+	{
+		snprintf(path, sizeof(path), "/tag-rules/%s/withdraw", publish.rules[0].id);
+		publish.ticket = social_send(path, "{}");
+		if (publish.ticket)
+		{
+			publish.asking = _ask_rules_withdraw;
+			rules_dequeue();
+		}
+		return TRUE;
+	}
+	base = rules == NONE ? NONE : rules_base(campaign, rules, &base_id);
+	if (base == NONE || !base_id[0])
+	{
+		rules_dequeue();
+		return TRUE;
+	}
+	/* (the player's own tag profile published first: PUBLISH asked it) */
+	if (tag_publish_allowed(base) && (!tag_publish_published(base) || tag_publish_sending(base)))
+	{
+		if (tag_publish_sending(base))
+			return FALSE;
+		social_chat_notice_text("Its tag profile isn't published: the rules weren't sent.");
+		rules_dequeue();
+		return TRUE;
+	}
+	text = port_tag_rules_text(campaign, rules);
+	if (!text || !rules_fingerprint(campaign, rules, publish.rules_sent, sizeof(publish.rules_sent)))
+	{
+		if (text)
+			free(text);
+		rules_dequeue();
+		return TRUE;
+	}
+	server_json_begin(&json);
+	server_json_object_begin(&json, NULL);
+	server_json_string(&json, "profile", base_id);
+	server_json_string(&json, "kind", campaign ? "campaign" : "multiplayer");
+	server_json_string(&json, "name", campaign ? port_tag_campaign_profiles_name(rules) : port_tag_mp_profiles_name(rules));
+	server_json_string(&json, "text", text);
+	server_json_object_end(&json);
+	free(text);
+	snprintf(path, sizeof(path), "/tag-rules/%s", publish.rules[0].id);
+	publish.ticket = json.failed ? 0 : social_send(path, server_json_text(&json));
+	server_json_free(&json);
+	if (publish.ticket)
+	{
+		publish.asking = _ask_rules;
+		rules_dequeue();
+	}
+	return TRUE;
+}
+
 /* (an ask of names failed) those not named asked again a while later */
 static void names_asked_again(
 	unsigned long now)
@@ -409,6 +583,11 @@ static void publish_next(
 			return;
 		}
 	}
+	/* (a multiplayer or campaign profile's rules, once its tag profile is
+	published) */
+	if (publish.rules_count && (!publish.rules_failed_at || now - publish.rules_failed_at >= PUBLISH_RETRY_MILLISECONDS) &&
+		rules_next())
+		return;
 	/* (a boost turned on or off) */
 	if (publish.boost_count)
 	{
@@ -580,6 +759,62 @@ static void publish_answered(
 			publish.boosts[publish.boost_count++].on = publish.boost_on;
 		}
 		break;
+	case _ask_rules:
+	case _ask_rules_withdraw:
+	{
+		long rules = port_tag_rules_find(publish.rules_campaign, "share_id", publish.id);
+
+		data = answered ? answer_data(&document) : -1;
+		if (answered && rules != NONE && publish.asking == _ask_rules)
+		{
+			double revision = 0;
+			char digits[24];
+			int sent = data >= 0 ? server_json_member(&document, data, "rules") : -1;
+
+			if (sent >= 0)
+				server_json_get_number(&document, server_json_member(&document, sent, "revision"), &revision);
+			snprintf(digits, sizeof(digits), "%ld", (long)revision);
+			rules_set(publish.rules_campaign, rules, "share_revision", digits);
+			rules_set(publish.rules_campaign, rules, "share_sent", publish.rules_sent);
+			error(_error_silent, "tag publish: rules %s sent (revision %ld)", publish.id, (long)revision);
+		}
+		else if (answered && rules != NONE)
+		{
+			rules_set(publish.rules_campaign, rules, "share_sent", "");
+			rules_set(publish.rules_campaign, rules, "share_revision", "");
+			error(_error_silent, "tag publish: rules %s taken down", publish.id);
+		}
+		else if (result == _community_net_answered && status == 404 && publish.asking == _ask_rules_withdraw)
+		{
+			/* (not the server's any more: taken down already) */
+			if (rules != NONE)
+				rules_set(publish.rules_campaign, rules, "share_sent", "");
+		}
+		else if (result == _community_net_answered && status >= 400 && status < 500)
+		{
+			char text[160];
+
+			snprintf(text, sizeof(text), "The community server refused the rules (%d): they weren't published.", status);
+			social_chat_notice_text(text);
+			error(_error_silent, "tag publish: rules %s refused (%d)", publish.id, status);
+		}
+		else
+		{
+			/* (sent again a while later) */
+			if (publish.rules_count < PUBLISH_RULES_QUEUED && rules_queued(publish.id) == NONE)
+			{
+				memmove(&publish.rules[1], &publish.rules[0], publish.rules_count * sizeof(publish.rules[0]));
+				publish.rules[0].campaign = publish.rules_campaign;
+				publish.rules[0].withdraw = publish.asking == _ask_rules_withdraw;
+				snprintf(publish.rules[0].id, sizeof(publish.rules[0].id), "%s", publish.id);
+				publish.rules_count++;
+			}
+			publish.rules_failed_at = system_milliseconds() | 1;
+		}
+		if (data >= -1 && answered)
+			server_json_document_free(&document);
+		break;
+	}
 	case _ask_names:
 		data = answered ? answer_data(&document) : -1;
 		if (data >= 0)
@@ -1076,4 +1311,142 @@ char const *tag_publish_name_of(
 		return id;
 	index = name_add(id);
 	return publish.names[index].name[0] ? publish.names[index].name : id;
+}
+
+/* ---------- a multiplayer or campaign profile's rules */
+
+short tag_publish_rules_state(
+	boolean campaign,
+	long rules)
+{
+	static struct
+	{
+		boolean campaign;
+		long rules;
+		unsigned long scans;
+		char fingerprint[20];
+		boolean made;
+	} cached;
+	char const *base_id;
+	long base;
+	char const *id;
+	unsigned long scans = campaign ? port_tag_campaign_profiles_scans() : port_tag_mp_profiles_scans();
+
+	if (rules == NONE || (rules >= (campaign ? port_tag_campaign_profiles_count() : port_tag_mp_profiles_count())))
+		return _tag_publish_rules_none;
+	base = rules_base(campaign, rules, &base_id);
+	if (base == NONE || !base_id[0])
+		return _tag_publish_rules_none;
+	id = rules_option(campaign, rules, "share_id");
+	if (rules_queued(id) != NONE || (publish.ticket && (publish.asking == _ask_rules ||
+		publish.asking == _ask_rules_withdraw) && !strcmp(publish.id, id)))
+		return _tag_publish_rules_sending;
+	if (!id[0] || !rules_option(campaign, rules, "share_sent")[0] ||
+		(tag_publish_allowed(base) && !tag_publish_published(base)))
+		return _tag_publish_rules_unpublished;
+	/* (its fingerprint made again only when a profile was written) */
+	if (!cached.made || cached.campaign != campaign || cached.rules != rules || cached.scans != scans)
+	{
+		cached.made = rules_fingerprint(campaign, rules, cached.fingerprint, sizeof(cached.fingerprint));
+		cached.campaign = campaign;
+		cached.rules = rules;
+		cached.scans = scans;
+	}
+	return cached.made && strcmp(cached.fingerprint, rules_option(campaign, rules, "share_sent")) ?
+		_tag_publish_rules_changed : _tag_publish_rules_published;
+}
+
+boolean tag_publish_rules_send(
+	boolean campaign,
+	long rules,
+	char *why,
+	short size)
+{
+	char const *base_id;
+	long base;
+	char id[40];
+	short queued;
+
+	why[0] = 0;
+	base = rules == NONE ? NONE : rules_base(campaign, rules, &base_id);
+	if (base == NONE)
+	{
+		snprintf(why, size, "Its tag profile isn't there: choose one first.");
+		return FALSE;
+	}
+	if (!base_id[0])
+	{
+		snprintf(why, size, "Its tag profile can't be published (an OLD FORMAT copy): choose another.");
+		return FALSE;
+	}
+	if (!publish_online())
+	{
+		snprintf(why, size, "Not signed in to the community server.");
+		return FALSE;
+	}
+	/* (its own id, made once) */
+	snprintf(id, sizeof(id), "%s", rules_option(campaign, rules, "share_id"));
+	if (strlen(id) != 32)
+	{
+		port_tag_meta_random_digits(id, 16);
+		id[32] = 0;
+		if (!rules_set(campaign, rules, "share_id", id))
+		{
+			snprintf(why, size, "Its file can't be written (the log says why).");
+			return FALSE;
+		}
+	}
+	/* (the player's tag profile published first, as it is listed or public) */
+	if (tag_publish_allowed(base) && !tag_publish_published(base) && !tag_publish_send(base, FALSE))
+	{
+		snprintf(why, size, "Its tag profile can't be published (the log says why).");
+		return FALSE;
+	}
+	queued = rules_queued(id);
+	if (queued == NONE)
+	{
+		if (publish.rules_count == PUBLISH_RULES_QUEUED)
+		{
+			snprintf(why, size, "Too much is waiting to be sent: try again in a moment.");
+			return FALSE;
+		}
+		queued = publish.rules_count++;
+	}
+	publish.rules[queued].campaign = campaign;
+	publish.rules[queued].withdraw = FALSE;
+	snprintf(publish.rules[queued].id, sizeof(publish.rules[queued].id), "%s", id);
+	publish.rules_failed_at = 0;
+	return TRUE;
+}
+
+boolean tag_publish_rules_withdraw(
+	boolean campaign,
+	long rules)
+{
+	char const *id = rules == NONE ? "" : rules_option(campaign, rules, "share_id");
+	short queued = rules_queued(id);
+
+	if (strlen(id) != 32)
+		return FALSE;
+	if (queued == NONE)
+	{
+		if (publish.rules_count == PUBLISH_RULES_QUEUED)
+			return FALSE;
+		queued = publish.rules_count++;
+	}
+	publish.rules[queued].campaign = campaign;
+	publish.rules[queued].withdraw = TRUE;
+	snprintf(publish.rules[queued].id, sizeof(publish.rules[queued].id), "%s", id);
+	publish.rules_failed_at = 0;
+	return TRUE;
+}
+
+void tag_publish_rules_mark_sent(
+	boolean campaign,
+	long rules)
+{
+	char digits[20];
+
+	if (rules != NONE && rules_fingerprint(campaign, rules, digits, sizeof(digits)))
+		rules_set(campaign, rules, "share_sent", digits);
 }

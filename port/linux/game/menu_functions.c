@@ -12353,12 +12353,97 @@ static boolean tags_profile_button(struct widget_instance *widget)
 	return TRUE;
 }
 
+/* a multiplayer or campaign profile's (its settings' lists): which kind,
+and its index (NONE elsewhere) */
+static long tags_rules_shown(boolean *campaign)
+{
+	short buttons = tags_buttons();
+
+	*campaign = buttons == _tags_buttons_campaign_profile;
+	if (buttons == _tags_buttons_mp_profile)
+		return tags_screen.mp_profile;
+	if (buttons == _tags_buttons_campaign_profile)
+		return tags_screen.campaign_profile;
+	return NONE;
+}
+
+/* its PUBLISH button's words: PUBLISH, UPDATE (changed since), TAKE DOWN
+or PUBLISHING...; NULL for none (its tag profile is not there, or cannot be
+published) */
+static wchar_t const *tags_rules_button_text(void)
+{
+	boolean campaign;
+	long rules = tags_rules_shown(&campaign);
+
+	switch (rules == NONE ? _tag_publish_rules_none : tag_publish_rules_state(campaign, rules))
+	{
+	case _tag_publish_rules_unpublished: return L"PUBLISH";
+	case _tag_publish_rules_sending: return L"PUBLISHING...";
+	case _tag_publish_rules_changed: return L"UPDATE";
+	case _tag_publish_rules_published: return tags_screen.take_down_asked ? L"TAKE DOWN?" : L"TAKE DOWN";
+	default: return NULL;
+	}
+}
+
+/* a multiplayer or campaign profile's PUBLISH, UPDATE or TAKE DOWN (asked
+twice): its rules sent, linked to its tag profile (published first when it
+is the player's own and is not) */
+static boolean tags_rules_publish(void)
+{
+	boolean campaign;
+	long rules = tags_rules_shown(&campaign);
+	short state = rules == NONE ? _tag_publish_rules_none : tag_publish_rules_state(campaign, rules);
+	long base = rules == NONE ? NONE : port_tag_profiles_find(campaign ?
+		port_tag_campaign_profiles_option(rules, "profile") : port_tag_mp_profiles_option(rules, "profile"));
+	char why[160];
+	char text[sizeof(tags_screen.message)];
+
+	if (state == _tag_publish_rules_published)
+	{
+		if (!tags_screen.take_down_asked)
+		{
+			tags_screen.take_down_asked = TRUE;
+			tags_message("TAKE DOWN again takes its rules off the community server (its tag profile stays).");
+			ui_play_audio_feedback_sound(SOUND_CURSOR);
+			return TRUE;
+		}
+		tags_screen.take_down_asked = FALSE;
+		ui_play_audio_feedback_sound(tag_publish_rules_withdraw(campaign, rules) ? SOUND_FORWARD : SOUND_ERROR);
+		tags_message("Taking its rules down...");
+		return TRUE;
+	}
+	tags_screen.take_down_asked = FALSE;
+	if (state != _tag_publish_rules_unpublished && state != _tag_publish_rules_changed)
+	{
+		ui_play_audio_feedback_sound(SOUND_ERROR);
+		return TRUE;
+	}
+	if (!tag_publish_rules_send(campaign, rules, why, (short)sizeof(why)))
+	{
+		tags_message(why);
+		ui_play_audio_feedback_sound(SOUND_ERROR);
+		return TRUE;
+	}
+	if (base != NONE && tag_publish_allowed(base) && tag_publish_sending(base))
+		snprintf(text, sizeof(text), "Publishing %s first, then these rules linked to it: they come with it when "
+			"it's downloaded.", port_tag_profiles_name(base));
+	else
+		snprintf(text, sizeof(text), "Publishing these rules, linked to %s: they come with it when it's downloaded.",
+			base != NONE ? port_tag_profiles_name(base) : "its tag profile");
+	tags_message(text);
+	ui_play_audio_feedback_sound(SOUND_FORWARD);
+	return TRUE;
+}
+
 /* "port tags publish button": a profile's PUBLISH (or UPDATE, or BOOST):
-its list (tags_publish_rows) */
+its list (tags_publish_rows); a multiplayer or campaign profile's rules'
+(tags_rules_publish) */
 static boolean tags_publish_button(struct widget_instance *widget)
 {
 	short rows[NUMBER_OF_TAGS_PUBLISH_ROWS];
 
+	if (tags_buttons() == _tags_buttons_mp_profile || tags_buttons() == _tags_buttons_campaign_profile)
+		return tags_rules_publish();
 	if (tags_buttons() != _tags_buttons_profile || tags_publish_rows(rows) == 0)
 	{
 		ui_play_audio_feedback_sound(SOUND_ERROR);
@@ -12409,7 +12494,8 @@ static void tags_buttons_update(struct widget_instance *list)
 	short buttons = tags_buttons();
 	/* (in its PUBLISH button's lists, and PICTURES: BACK alone) */
 	boolean publishing = tags_screen.list == _tags_list_publish || tags_screen.list == _tags_list_pictures;
-	wchar_t const *publish = buttons == _tags_buttons_profile && !publishing ? tags_publish_button_text() : NULL;
+	wchar_t const *publish = buttons == _tags_buttons_profile && !publishing ? tags_publish_button_text() :
+		buttons == _tags_buttons_mp_profile || buttons == _tags_buttons_campaign_profile ? tags_rules_button_text() : NULL;
 	char view[ROW_TEXT_LENGTH];
 	char shown[sizeof(tags_screen.buttons_shown)];
 	wchar_t wide[ROW_TEXT_LENGTH];
@@ -12423,9 +12509,10 @@ static void tags_buttons_update(struct widget_instance *list)
 		upper_copy(name, sizeof(name), port_tag_profiles_name(tags_screen.profile));
 		snprintf(view, sizeof(view), "VIEW %.14s%s PROFILE", name, strlen(name) > 14 ? "..." : "");
 	}
-	snprintf(shown, sizeof(shown), "%d %d %d %c %d %s", buttons, tags_screen.downloaded,
+	snprintf(shown, sizeof(shown), "%d %d %d %c%c%d %d %s", buttons, tags_screen.downloaded,
 		tags_screen.profile != NONE && port_tag_profiles_downloaded(tags_screen.profile),
-		publish ? (char)publish[0] : '-', publishing, view);
+		publish ? (char)publish[0] : '-', publish && publish[0] ? (char)publish[ustrlen(publish) - 1] : '-',
+		publish ? (int)ustrlen(publish) : 0, publishing, view);
 	if (!strcmp(shown, tags_screen.buttons_shown))
 		return;
 	new_button = named(screen, "button_new", 0);

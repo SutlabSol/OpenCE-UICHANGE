@@ -454,6 +454,8 @@ struct social_card_details
 	/* (how many rows a list shows, as last drawn) */
 	short scroll_room[NUMBER_OF_TAG_REBUILD_MAP_KINDS];
 	short tag_count;
+	/* (the multiplayer and campaign rules that come with it) */
+	short rules_count;
 	/* (each category's tags; the last, those of none) */
 	short categories[NUMBER_OF_TAG_INJECTOR_CATEGORIES + 1];
 	short archive;
@@ -3259,6 +3261,8 @@ static void card_details_plan(
 	card_details_local(&into);
 	tag_rebuild_cancel();
 	/* (its plan's: what comes of it said, failed or made) */
+	/* (with the rules this player published for it) */
+	tag_rebuild_rules_by(social_menu.player.code);
 	details->started = tag_rebuild_start(details->id, into);
 	if (!details->started)
 		snprintf(details->status, sizeof(details->status), "Its details cannot be asked for now (offline?).");
@@ -3433,6 +3437,7 @@ static void card_details_update(
 		}
 	}
 	details->tag_count = tag_rebuild_tag_count();
+	details->rules_count = tag_rebuild_rules_count();
 	details->makeable = tag_rebuild_makeable();
 	details->stock = 0;
 	csmemset(details->categories, 0, sizeof(details->categories));
@@ -3803,8 +3808,15 @@ static real card_details_layout(
 		campaign_score_panel_text(panel, text, NULL, left, right, y + fonts->title.line_height + 2.0f, 1.0f,
 			_campaign_score_text_left, &color);
 		if (details->had)
-			snprintf(text, sizeof(text), "%d SOURCE MAP%s, %d TAG%s", maps, maps == 1 ? "" : "S", details->tag_count,
-				details->tag_count == 1 ? "" : "S");
+		{
+			int length = snprintf(text, sizeof(text), "%d SOURCE MAP%s, %d TAG%s", maps, maps == 1 ? "" : "S",
+				details->tag_count, details->tag_count == 1 ? "" : "S");
+
+			/* (and the multiplayer and campaign profiles that come with it) */
+			if (details->rules_count && length > 0 && length < (int)sizeof(text))
+				snprintf(text + length, sizeof(text) - length, ", %d RULE SET%s", details->rules_count,
+					details->rules_count == 1 ? "" : "S");
+		}
 		else
 			snprintf(text, sizeof(text), "...");
 		campaign_score_panel_text(panel, text, NULL, left, right, y + fonts->title.line_height + 2.0f, 1.0f,

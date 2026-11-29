@@ -75,4 +75,24 @@ char const *tag_publish_name_of(char const *id);
 /* a name the server gave with an id (a profile's owner, its authors) */
 void tag_publish_name_learn(char const *id, char const *name);
 
+/* ---------- a multiplayer or campaign profile's rules (campaign: which
+kind; rules: its index of port_tag_mp_profiles.h's), published linked to
+its tag profile's published id: the player's own tag profile is published
+first, a downloaded one's is its owner's */
+enum
+{
+	/* (its tag profile is not here, or cannot be published) */
+	_tag_publish_rules_none,
+	_tag_publish_rules_unpublished,
+	_tag_publish_rules_sending,
+	_tag_publish_rules_published,
+	/* (published, changed since) */
+	_tag_publish_rules_changed,
+};
+short tag_publish_rules_state(boolean campaign, long rules);
+/* PUBLISH and UPDATE: FALSE with why it cannot be */
+boolean tag_publish_rules_send(boolean campaign, long rules, char *why, short size);
+boolean tag_publish_rules_withdraw(boolean campaign, long rules);
+/* (tag_rebuild.c) the player's own rules made again here: as sent */
+void tag_publish_rules_mark_sent(boolean campaign, long rules);
 #endif
