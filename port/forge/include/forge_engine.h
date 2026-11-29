@@ -359,6 +359,9 @@ struct forge_live_instance
 	stands from the object, up and turned (forge_tele_*) */
 	float tele_dz, tele_dyaw;
 	float orig_x, orig_y, orig_z; /* Original scenario position if is_default_scenario_object == 1 */
+	/* (and how it was turned then: a map's own object put back as it was
+	makes no edit, forge_default_place_changed) */
+	float orig_yaw, orig_pitch, orig_roll;
 	float x, y, z;
 	float yaw, pitch, roll;
 	/* its size (0: as made, 1): a scenery's or an effect's, Object Settings'

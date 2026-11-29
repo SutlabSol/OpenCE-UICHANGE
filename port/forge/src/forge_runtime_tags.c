@@ -6951,6 +6951,9 @@ static void forge_saved_default_edits_apply(struct scenario *scen, char const *t
 	};
 	char const *cur = text;
 	int line_index = 0, made = 0;
+	/* (the placements the edits took, one each) */
+	static uint8_t *taken[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+	int taken_count = 0;
 
 	memset(s_default_edit_in_scenario, 0, sizeof(s_default_edit_in_scenario));
 	s_default_edit_in_scenario_count = 0;
@@ -6973,43 +6976,69 @@ static void forge_saved_default_edits_apply(struct scenario *scen, char const *t
 			uint8_t *best = NULL;
 			int best_netgame = 0;
 			float best_d2 = 36.0f;
+			uint32_t group_blocks = forge_default_edit_blocks((uint32_t)grp);
+			/* (pass 0: one already where the edit puts it, as a Custom Edition
+			save's file has it, which is left as it is: looked for near the
+			edit's old place, it would be another object beside it. Pass 1:
+			the one near the old place, moved) */
+			int pass, in_place = 0;
 			size_t b;
 			long i;
+			int t;
 
-			for (b = 0; b < sizeof(blocks) / sizeof(blocks[0]); b++)
+			for (pass = 0; pass < 2 && !best; pass++)
 			{
-				struct tag_block const *block = (struct tag_block const *)((uint8_t const *)scen + blocks[b].block);
+				float px = pass ? ox : nx, py = pass ? oy : ny, pz = pass ? oz : nz;
 
-				for (i = 0; block->address && i < block->count; i++)
+				best_d2 = pass ? 36.0f : (deleted ? 0.0f : 0.0004f);
+				for (b = 0; b < sizeof(blocks) / sizeof(blocks[0]); b++)
 				{
-					uint8_t *element = (uint8_t *)block->address + (size_t)i * blocks[b].size;
-					struct scenario_object_datum const *placement = (struct scenario_object_datum const *)element;
-					float dx = placement->position.x - ox, dy = placement->position.y - oy, dz = placement->position.z - oz;
-					float d2 = dx * dx + dy * dy + dz * dz;
+					struct tag_block const *block = (struct tag_block const *)((uint8_t const *)scen + blocks[b].block);
 
-					if (placement->palette_entry_index >= 0 && d2 < best_d2)
+					if (!(group_blocks & (1u << b)))
+						continue;
+					for (i = 0; block->address && i < block->count; i++)
 					{
+						uint8_t *element = (uint8_t *)block->address + (size_t)i * blocks[b].size;
+						struct scenario_object_datum const *placement = (struct scenario_object_datum const *)element;
+						float dx = placement->position.x - px, dy = placement->position.y - py, dz = placement->position.z - pz;
+						float d2 = dx * dx + dy * dy + dz * dz;
+
+						if (placement->palette_entry_index < 0 || d2 >= best_d2)
+							continue;
+						for (t = 0; t < taken_count && taken[t] != element; t++)
+							;
+						if (t < taken_count)
+							continue;
 						best_d2 = d2;
 						best = element;
 						best_netgame = 0;
 					}
 				}
-			}
-			for (i = 0; scen->netgame_equipment.address && i < scen->netgame_equipment.count; i++)
-			{
-				struct scenario_netgame_equipment *equipment =
-					(struct scenario_netgame_equipment *)scen->netgame_equipment.address + i;
-				float dx = equipment->position.x - ox, dy = equipment->position.y - oy, dz = equipment->position.z - oz;
-				float d2 = dx * dx + dy * dy + dz * dz;
-
-				if (equipment->item_collection.index != NONE && d2 <= best_d2)
+				for (i = 0; (group_blocks & (1u << 8)) && scen->netgame_equipment.address && i < scen->netgame_equipment.count; i++)
 				{
+					struct scenario_netgame_equipment *equipment =
+						(struct scenario_netgame_equipment *)scen->netgame_equipment.address + i;
+					float dx = equipment->position.x - px, dy = equipment->position.y - py, dz = equipment->position.z - pz;
+					float d2 = dx * dx + dy * dy + dz * dz;
+
+					if (equipment->item_collection.index == NONE || d2 >= best_d2)
+						continue;
+					for (t = 0; t < taken_count && taken[t] != (uint8_t *)equipment; t++)
+						;
+					if (t < taken_count)
+						continue;
 					best_d2 = d2;
 					best = (uint8_t *)equipment;
 					best_netgame = 1;
 				}
+				in_place = best && !pass;
 			}
-			if (best && !best_netgame)
+			if (best && taken_count < FORGE_MAX_DEFAULT_OBJECT_EDITS)
+				taken[taken_count++] = best;
+			if (in_place)
+				;
+			else if (best && !best_netgame)
 			{
 				struct scenario_object_datum *placement = (struct scenario_object_datum *)best;
 

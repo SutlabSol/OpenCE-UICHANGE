@@ -107,6 +107,11 @@ struct forge_default_object_edit
 	uint16_t respawn_seconds;
 };
 
+/* the scenario blocks a map's own object's edit of the group may move: bits
+0-7 the placement blocks (scenery, bipeds, vehicles, equipment, weapons,
+machines, controls, light fixtures), bit 8 netgame equipment */
+uint32_t forge_default_edit_blocks(uint32_t group_tag);
+
 struct forge_player_spawn_entry
 {
 	float x, y, z;

@@ -5158,6 +5158,55 @@ static int forge_mem_source_read(void *context, uint32_t offset, uint32_t size, 
 	return 1;
 }
 
+/* the placements the save's edits of the map's own objects have taken, by
+their offset in the file: one each, so two edits near each other don't both
+move one placement (and leave the other where it was) */
+static uint32_t s_default_edit_taken[FORGE_MAX_DEFAULT_OBJECT_EDITS];
+static int32_t s_default_edit_taken_count;
+
+static void default_edit_taken_reset(void)
+{
+	s_default_edit_taken_count = 0;
+}
+
+static int default_edit_taken(uint32_t foff)
+{
+	int32_t i;
+
+	for (i = 0; i < s_default_edit_taken_count; i++)
+	{
+		if (s_default_edit_taken[i] == foff)
+			return 1;
+	}
+	return 0;
+}
+
+static void default_edit_take(uint32_t foff)
+{
+	if (s_default_edit_taken_count < FORGE_MAX_DEFAULT_OBJECT_EDITS)
+		s_default_edit_taken[s_default_edit_taken_count++] = foff;
+}
+
+/* the scenario blocks an edit of a map's own object of the group may be
+in: bits 0-7 the placement blocks (scenery, bipeds, vehicles, equipment,
+weapons, machines, controls, light fixtures), bit 8 netgame equipment. A
+weapon's edit never moves the scenery beside it. Unknown groups: all */
+uint32_t forge_default_edit_blocks(uint32_t group_tag)
+{
+	switch (group_tag)
+	{
+	case 0x7363656Eu: return 1u << 0; /* scen */
+	case 0x62697064u: return 1u << 1; /* bipd */
+	case 0x76656869u: return 1u << 2; /* vehi */
+	case 0x65716970u: return (1u << 3) | (1u << 8); /* eqip */
+	case 0x77656170u: return (1u << 4) | (1u << 8); /* weap */
+	case 0x6D616368u: return 1u << 5; /* mach */
+	case 0x6374726Cu: return 1u << 6; /* ctrl */
+	case 0x6C696669u: return 1u << 7; /* lifi */
+	default: return 0x1FFu;
+	}
+}
+
 static void inplace_apply_default_object_edit(
 	struct forge_byte_buf *out,
 	uint32_t tag_data_offset,
@@ -5182,18 +5231,22 @@ static void inplace_apply_default_object_edit(
 	float best_obj_d2 = 36.0f; /* Within 6.0 world units of original spawn position */
 	uint32_t best_ne_foff = 0;
 	float best_ne_d2 = 36.0f;
+	uint32_t blocks = forge_default_edit_blocks(de ? de->group_tag : 0);
 	size_t b;
 	int32_t i;
 
 	if (!out || !out->data || !de || !de->active)
 		return;
 
-	/* 1. Search standard scenario object placement blocks */
+	/* 1. Search standard scenario object placement blocks (the group's, and
+	none another edit took) */
 	for (b = 0; b < 8; b++)
 	{
 		uint32_t f_off = scnr_foff + obj_blocks[b].blk_off;
 		int32_t cnt;
 		uint32_t addr, arr_foff;
+		if (!(blocks & (1u << b)))
+			continue;
 		if (f_off + 12u > out->size)
 			continue;
 		cnt = read_s32(out->data + f_off + 0u);
@@ -5207,6 +5260,8 @@ static void inplace_apply_default_object_edit(
 			float ex, ey, ez, dx, dy, dz, d2;
 			if (eo + obj_blocks[b].elem_sz > out->size)
 				break;
+			if (read_s16(out->data + eo + 0x00u) < 0 || default_edit_taken(eo))
+				continue;
 			ex = read_f32(out->data + eo + 0x08u);
 			ey = read_f32(out->data + eo + 0x0Cu);
 			ez = read_f32(out->data + eo + 0x10u);
@@ -5222,8 +5277,54 @@ static void inplace_apply_default_object_edit(
 		}
 	}
 
+	/* 2. Search multiplayer netgame_equipment block (MP weapons, powerups, grenades) */
+	if (blocks & (1u << 8))
+	{
+		uint32_t ne_field = scnr_foff + (uint32_t)offsetof(struct scenario, netgame_equipment);
+		if (ne_field + 12u <= out->size)
+		{
+			int32_t cnt = read_s32(out->data + ne_field + 0u);
+			uint32_t addr = read_u32(out->data + ne_field + 4u);
+			if (cnt > 0 && addr >= CE_TAG_BASE_ADDR)
+			{
+				uint32_t arr_foff = tag_data_offset + (addr - CE_TAG_BASE_ADDR);
+				for (i = 0; i < cnt; i++)
+				{
+					uint32_t eo = arr_foff + (uint32_t)i * 144u;
+					float ex, ey, ez, dx, dy, dz, d2;
+					if (eo + 144u > out->size)
+						break;
+					if (read_s32(out->data + eo + 0x5Cu) == -1 || default_edit_taken(eo))
+						continue;
+					ex = read_f32(out->data + eo + 0x40u);
+					ey = read_f32(out->data + eo + 0x44u);
+					ez = read_f32(out->data + eo + 0x48u);
+					dx = ex - de->orig_x;
+					dy = ey - de->orig_y;
+					dz = ez - de->orig_z;
+					d2 = dx * dx + dy * dy + dz * dz;
+					if (d2 < best_ne_d2)
+					{
+						best_ne_d2 = d2;
+						best_ne_foff = eo;
+					}
+				}
+			}
+		}
+	}
+
+	/* (only the nearer of the two is this edit's object) */
+	if (best_ne_foff > 0 && best_obj_foff > 0)
+	{
+		if (best_ne_d2 <= best_obj_d2)
+			best_obj_foff = 0;
+		else
+			best_ne_foff = 0;
+	}
+
 	if (best_obj_foff > 0)
 	{
+		default_edit_take(best_obj_foff);
 		if (de->deleted)
 		{
 			write_s16(out->data + best_obj_foff + 0x00u, -1);
@@ -5242,41 +5343,9 @@ static void inplace_apply_default_object_edit(
 		}
 	}
 
-	/* 2. Search multiplayer netgame_equipment block (MP weapons, powerups, grenades, vehicles) */
+	if (best_ne_foff > 0)
 	{
-		uint32_t ne_field = scnr_foff + (uint32_t)offsetof(struct scenario, netgame_equipment);
-		if (ne_field + 12u <= out->size)
-		{
-			int32_t cnt = read_s32(out->data + ne_field + 0u);
-			uint32_t addr = read_u32(out->data + ne_field + 4u);
-			if (cnt > 0 && addr >= CE_TAG_BASE_ADDR)
-			{
-				uint32_t arr_foff = tag_data_offset + (addr - CE_TAG_BASE_ADDR);
-				for (i = 0; i < cnt; i++)
-				{
-					uint32_t eo = arr_foff + (uint32_t)i * 144u;
-					float ex, ey, ez, dx, dy, dz, d2;
-					if (eo + 144u > out->size)
-						break;
-					ex = read_f32(out->data + eo + 0x40u);
-					ey = read_f32(out->data + eo + 0x44u);
-					ez = read_f32(out->data + eo + 0x48u);
-					dx = ex - de->orig_x;
-					dy = ey - de->orig_y;
-					dz = ez - de->orig_z;
-					d2 = dx * dx + dy * dy + dz * dz;
-					if (d2 < best_ne_d2)
-					{
-						best_ne_d2 = d2;
-						best_ne_foff = eo;
-					}
-				}
-			}
-		}
-	}
-
-	if (best_ne_foff > 0 && (best_obj_foff == 0 || best_ne_d2 <= best_obj_d2))
-	{
+		default_edit_take(best_ne_foff);
 		if (de->deleted)
 		{
 			write_s16(out->data + best_ne_foff + 0x04u, 0);
@@ -6232,6 +6301,7 @@ static void cb_undo_previous_flg1_edits(
 	if (!out || !out->data || !prev_state_text)
 		return;
 
+	default_edit_taken_reset();
 	while (*cur)
 	{
 		size_t len = 0;
@@ -6248,7 +6318,7 @@ static void cb_undo_previous_flg1_edits(
 				float ox = 0.0f, oy = 0.0f, oz = 0.0f;
 				float nx = 0.0f, ny = 0.0f, nz = 0.0f;
 				float nyaw = 0.0f, npitch = 0.0f, nroll = 0.0f;
-				if (sscanf(line + 13, "%x|%d|%f|%f|%f|%f|%f|%f|%f|%f|%f",
+				if (sscanf(line + 13, "%u|%d|%f|%f|%f|%f|%f|%f|%f|%f|%f",
 						&grp, &del_flag, &ox, &oy, &oz, &nx, &ny, &nz, &nyaw, &npitch, &nroll) >= 8 &&
 					!del_flag)
 				{
@@ -6811,7 +6881,9 @@ int forge_export_scenario_map(
 
 	if (edits)
 	{
-		/* 1. Apply edits/deletions to default scenario objects */
+		/* 1. Apply edits/deletions to default scenario objects (each its own
+		placement: the undo's taken ones are free again) */
+		default_edit_taken_reset();
 		for (i = 0; i < edits->default_edit_count; i++)
 		{
 			inplace_apply_default_object_edit(&out, tag_data_offset, scnr_foff, &edits->default_edits[i]);

@@ -2413,6 +2413,53 @@ static int32_t forge_default_edit_find(struct forge_live_instance const *inst)
 	return -1;
 }
 
+/* whether a map's own object is no longer where (and how) it was found: more
+than physics settling it moves it. Its turn is told by its forward and up, as
+the angles of one standing up can come out in more than one way */
+static int forge_default_place_changed(struct forge_live_instance const *inst)
+{
+	float dx = inst->x - inst->orig_x;
+	float dy = inst->y - inst->orig_y;
+	float dz = inst->z - inst->orig_z;
+	real_vector3d f0, u0, f1, u1;
+	float df, du;
+
+	if (inst->gametype_flags || dx * dx + dy * dy + dz * dz > 0.01f)
+		return 1;
+	euler_to_forward_up(inst->orig_yaw, inst->orig_pitch, inst->orig_roll, &f0, &u0);
+	euler_to_forward_up(inst->yaw, inst->pitch, inst->roll, &f1, &u1);
+	df = (f0.i - f1.i) * (f0.i - f1.i) + (f0.j - f1.j) * (f0.j - f1.j) + (f0.k - f1.k) * (f0.k - f1.k);
+	du = (u0.i - u1.i) * (u0.i - u1.i) + (u0.j - u1.j) * (u0.j - u1.j) + (u0.k - u1.k) * (u0.k - u1.k);
+	return df > 0.0025f || du > 0.0025f;
+}
+
+/* a map's own object found with a saved edit: where the edit puts it, not
+where physics left it, so that putting it back (Forge mode's origins) or
+selecting it saves the edit's place again rather than drifting from it */
+static void forge_default_take_saved_place(struct forge_live_instance *inst)
+{
+	int32_t i;
+	struct forge_default_object_edit const *de;
+
+	if (!inst || !inst->is_default_scenario_object)
+		return;
+	i = inst->edit_entry_index >= 0 ? inst->edit_entry_index : forge_default_edit_find(inst);
+	if (i < 0 || i >= (int32_t)g_forge.edit_state.default_edit_count ||
+		!g_forge.edit_state.default_edits[i].active || g_forge.edit_state.default_edits[i].deleted)
+		return;
+	de = &g_forge.edit_state.default_edits[i];
+	inst->edit_entry_index = i;
+	inst->orig_x = de->orig_x;
+	inst->orig_y = de->orig_y;
+	inst->orig_z = de->orig_z;
+	inst->x = de->new_x;
+	inst->y = de->new_y;
+	inst->z = de->new_z;
+	inst->yaw = de->new_yaw;
+	inst->pitch = de->new_pitch;
+	inst->roll = de->new_roll;
+}
+
 static void forge_ensure_default_object_edit_entry(struct forge_live_instance *inst)
 {
 	int32_t i;
@@ -2488,9 +2535,10 @@ static int32_t adopt_default_scenario_object(long object_index)
 		if (g_forge.live_instances[i].active &&
 			g_forge.live_instances[i].object_index == object_index)
 		{
-			/* (an AI spawn's model is its marker, with its own entry) */
+			/* (an AI spawn's model is its marker, with its own entry. Looked
+			at or picked is no edit: one is made as it is changed) */
 			if (g_forge.live_instances[i].group_tag != FORGE_GROUP_AI_SPAWN)
-				forge_ensure_default_object_edit_entry(&g_forge.live_instances[i]);
+				forge_default_take_saved_place(&g_forge.live_instances[i]);
 			return i;
 		}
 	}
@@ -2531,9 +2579,14 @@ static int32_t adopt_default_scenario_object(long object_index)
 	inst->y = obj->object.position.y;
 	inst->z = obj->object.position.z;
 	forward_up_to_euler(&obj->object.forward, &obj->object.up, &inst->yaw, &inst->pitch, &inst->roll);
+	inst->orig_yaw = inst->yaw;
+	inst->orig_pitch = inst->pitch;
+	inst->orig_roll = inst->roll;
 	snprintf(inst->tag_path, sizeof(inst->tag_path), "%s", tname);
 
-	forge_ensure_default_object_edit_entry(inst);
+	/* (one with a saved edit: where it puts it; one without makes none until
+	it is moved, turned, deleted or given settings) */
+	forge_default_take_saved_place(inst);
 
 	return live_idx;
 }
@@ -5895,7 +5948,11 @@ void forge_init_map_scenario_entities(void)
 			inst->y = obj->object.position.y;
 			inst->z = obj->object.position.z;
 			forward_up_to_euler(&obj->object.forward, &obj->object.up, &inst->yaw, &inst->pitch, &inst->roll);
+			inst->orig_yaw = inst->yaw;
+			inst->orig_pitch = inst->pitch;
+			inst->orig_roll = inst->roll;
 			snprintf(inst->tag_path, sizeof(inst->tag_path), "%s", tname);
+			forge_default_take_saved_place(inst);
 		}
 	}
 
@@ -7400,6 +7457,9 @@ static void forge_origins_note(void)
 		inst->orig_y = inst->y = obj->object.position.y;
 		inst->orig_z = inst->z = obj->object.position.z;
 		forward_up_to_euler(&obj->object.forward, &obj->object.up, &inst->yaw, &inst->pitch, &inst->roll);
+		inst->orig_yaw = inst->yaw;
+		inst->orig_pitch = inst->pitch;
+		inst->orig_roll = inst->roll;
 		snprintf(inst->tag_path, sizeof(inst->tag_path), "%s", tag_get_name(obj->definition_index));
 		/* (its SPAWN ON and RESPAWN, saved with the map; in a match only one
 		with either is followed) */
@@ -7408,6 +7468,8 @@ static void forge_origins_note(void)
 			memset(inst, 0, sizeof(*inst));
 			g_forge.live_instance_count--;
 		}
+		else
+			forge_default_take_saved_place(inst);
 	}
 }
 
@@ -8368,9 +8430,17 @@ static void forge_select_instance(int best)
 	{
 		real_vector3d efwd, eup;
 		float df, du;
-		inst->x = obj->object.position.x;
-		inst->y = obj->object.position.y;
-		inst->z = obj->object.position.z;
+		float ox = obj->object.position.x - inst->x;
+		float oy = obj->object.position.y - inst->y;
+		float oz = obj->object.position.z - inst->z;
+		/* (where it is kept when physics only settled it there: letting go of
+		it puts it back, rather than saving the settled place over its own) */
+		if (ox * ox + oy * oy + oz * oz > 0.09f)
+		{
+			inst->x = obj->object.position.x;
+			inst->y = obj->object.position.y;
+			inst->z = obj->object.position.z;
+		}
 		euler_to_forward_up(inst->yaw, inst->pitch, inst->roll, &efwd, &eup);
 		df = (efwd.i - obj->object.forward.i) * (efwd.i - obj->object.forward.i) +
 			(efwd.j - obj->object.forward.j) * (efwd.j - obj->object.forward.j) +
@@ -8675,10 +8745,12 @@ static void forge_props_restore(int32_t live_idx, struct forge_props_snapshot co
 			g_forge.edit_state.placed_objects[inst->edit_entry_index].team_index = inst->team_designator;
 			g_forge.edit_state.placed_objects[inst->edit_entry_index].gametype_flags = inst->gametype_flags;
 		}
-		else if (inst->is_default_scenario_object && inst->edit_entry_index >= 0 &&
-			inst->edit_entry_index < (int)g_forge.edit_state.default_edit_count)
+		else if (inst->is_default_scenario_object)
 		{
-			g_forge.edit_state.default_edits[inst->edit_entry_index].gametype_flags = inst->gametype_flags;
+			if (inst->gametype_flags || inst->edit_entry_index >= 0)
+				forge_ensure_default_object_edit_entry(inst);
+			if (inst->edit_entry_index >= 0 && inst->edit_entry_index < (int)g_forge.edit_state.default_edit_count)
+				g_forge.edit_state.default_edits[inst->edit_entry_index].gametype_flags = inst->gametype_flags;
 		}
 	}
 }
@@ -10717,6 +10789,8 @@ void forge_3d_update(float dt)
 					{
 						g_forge.edit_state.placed_objects[inst->edit_entry_index].gametype_flags = inst->gametype_flags;
 					}
+					if (inst->is_default_scenario_object && (inst->gametype_flags || inst->edit_entry_index >= 0))
+						forge_ensure_default_object_edit_entry(inst);
 					if (inst->is_default_scenario_object && inst->edit_entry_index >= 0 &&
 						inst->edit_entry_index < (int)g_forge.edit_state.default_edit_count)
 					{
@@ -10866,9 +10940,16 @@ void forge_3d_update(float dt)
 						struct object_datum *obj = forge_valid_object_get(inst->object_index);
 						if (obj)
 						{
-							inst->x = obj->object.position.x;
-							inst->y = obj->object.position.y;
-							inst->z = obj->object.position.z;
+							float ox = obj->object.position.x - inst->x;
+							float oy = obj->object.position.y - inst->y;
+							float oz = obj->object.position.z - inst->z;
+							/* (kept where it is when physics only settled it: forge_select_instance) */
+							if (ox * ox + oy * oy + oz * oz > 0.09f)
+							{
+								inst->x = obj->object.position.x;
+								inst->y = obj->object.position.y;
+								inst->z = obj->object.position.z;
+							}
 							forward_up_to_euler(&obj->object.forward, &obj->object.up, &inst->yaw, &inst->pitch, &inst->roll);
 						}
 						g_forge.grab_yaw = inst->yaw;
