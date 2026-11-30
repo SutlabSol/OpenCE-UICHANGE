@@ -21,6 +21,8 @@
 long port_tag_profiles_scan(void);
 long port_tag_profiles_tag_find_from(long profile, unsigned long group, char const *name, char const *map);
 int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size);
+int port_tag_profiles_tag_fingerprint_seed(long profile, long tag, const char *digits);
+int port_tag_profiles_meta_save(long profile);
 char const *port_tag_profiles_id(long profile);
 char const *port_tag_profiles_owner(long profile);
 long port_tag_profiles_revision(long profile);
@@ -258,6 +260,35 @@ static void client_forget(
 	void)
 {
 	csmemset(&client, 0, sizeof(client));
+}
+
+/* (a client) the downloaded profile made the host's share: its tags given
+the fingerprints the manifest told, not hashed again the next time a host
+of it is joined (hundreds of MB, read while the game waits) */
+static void manifest_fingerprints_seed(
+	long profile)
+{
+	struct manifest const *manifest = &client.manifest;
+	long seeded = 0;
+	short index;
+
+	if (profile == NONE || !client.parsed)
+		return;
+	for (index = 0; index < manifest->tag_count; index++)
+	{
+		struct manifest_tag const *tag = &manifest->tags[index];
+		long kept;
+
+		if (!strcmp(tag->fingerprint, "-"))
+			continue;
+		kept = port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map);
+		if (kept != NONE && port_tag_profiles_tag_fingerprint_seed(profile, kept, tag->fingerprint))
+			seeded++;
+	}
+	if (seeded)
+		port_tag_profiles_meta_save(profile);
+	error(_error_silent, "tag share: %ld of the manifest's %d fingerprints kept with the downloaded profile", seeded,
+		manifest->tag_count);
 }
 
 /* ---------- public code */
@@ -556,6 +587,16 @@ short tag_share2_client_plan(
 	return _tag_share2_wait;
 }
 
+boolean tag_share2_client_asking(
+	unsigned long *asked_at)
+{
+	if (!client.asked || client.answered)
+		return FALSE;
+	if (asked_at)
+		*asked_at = client.asked_at;
+	return TRUE;
+}
+
 boolean tag_share2_downloaded(
 	byte const *hash,
 	char const *share_id)
@@ -586,6 +627,7 @@ boolean tag_share2_downloaded(
 		port_tag_profiles_downloaded_identity(downloaded, manifest->id, manifest->owner, authors,
 			manifest->author_count, manifest->revision, manifest->unreliable, share_id);
 		port_tag_profiles_scan();
+		manifest_fingerprints_seed(port_tag_profiles_downloaded_find(manifest->id));
 		/* (counted on the owner's creator profile) */
 		tag_publish_downloaded(manifest->id, "join");
 	}
@@ -622,4 +664,5 @@ void tag_share2_full_imported(
 		tag_publish_downloaded(manifest->id, "join");
 	}
 	port_tag_profiles_scan();
+	manifest_fingerprints_seed(port_tag_profiles_downloaded_find(manifest->id));
 }

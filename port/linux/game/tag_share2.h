@@ -56,6 +56,9 @@ void tag_share2_handle_message(long machine_index, unsigned short const *data, u
 /* (a client) what to do of the host's share (its hash and id) */
 short tag_share2_client_plan(byte const *share_hash, char const *share_id, byte *download_hash,
 	unsigned long *download_size);
+/* (a client) whether its ask for the tags it has not got is sent and not
+answered yet, and when it was sent */
+boolean tag_share2_client_asking(unsigned long *asked_at);
 /* (a client) a share's archive downloaded: TRUE if it was the delta asked
 for, the downloaded profile made the share */
 boolean tag_share2_downloaded(byte const *hash, char const *share_id);

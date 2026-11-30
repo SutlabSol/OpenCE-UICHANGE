@@ -78,6 +78,7 @@ one, as chosen, so a game listed for every build stays so.
 #include "tag_campaign.h"
 #include "tag_multiplayer.h"
 #include "tag_share2.h"
+#include "network_extensions.h"
 #include "network_replay.h"
 #include "halo_firefight.h"
 #include "mcc_cache.h"
@@ -159,6 +160,12 @@ enum
 	TAG_SHARE_RETELL_MILLISECONDS = 10000,
 	/* (a client's players held while its share's download has not begun, at most) */
 	TAG_SHARE_HOLD_MILLISECONDS = 30000,
+	/* (... and before the host has told whether it plays one: a player
+	asked for at once would join a game in progress, its level loaded
+	before the share is told. A host that announced network extensions
+	tells it; one that has not yet is waited for a moment) */
+	TAG_SHARE_UNTOLD_MILLISECONDS = 8000,
+	TAG_SHARE_UNANNOUNCED_MILLISECONDS = 1500,
 	/* a share is made this long after what it is made of last changed (not
 	for each profile Server Setup's TAG PROFILE passes over) */
 	TAG_SHARE_SETTLE_MILLISECONDS = 1500,
@@ -314,6 +321,9 @@ static struct
 	boolean remote_heard;
 	/* (when the host told the share: tag_multiplayer_client_holds_players) */
 	unsigned long remote_at;
+	/* (... and since when the game's map was named and the share not told) */
+	boolean untold_timing;
+	unsigned long untold_since;
 	char asked_id[TAG_MULTIPLAYER_ID_DIGITS + 1];
 	/* (the host) the multiplayer profile its game plays, or a co-op game's
 	campaign profile or profile the randomizer plays (game_kind; its file's
@@ -968,17 +978,39 @@ boolean tag_multiplayer_client_holds_players(
 {
 	struct network_game *game = network_game_get_game();
 	struct share const *remote = &tag_multiplayer.remote;
+	unsigned long now = system_milliseconds();
+	unsigned long since;
 
+	if (!network_game_distributed_client() || !game_takes(game) || network_replay_playing() || playing())
+		return FALSE;
+	/* (the host has not told its share yet, which comes after its settings
+	name the map: a player asked for now would join a game in progress at
+	once, its level loaded without the tags) */
+	if (!tag_multiplayer.remote_heard)
+	{
+		if (!tag_multiplayer.untold_timing)
+		{
+			tag_multiplayer.untold_timing = TRUE;
+			tag_multiplayer.untold_since = now;
+		}
+		return !elapsed(tag_multiplayer.untold_since, now, network_extensions_host_announced() ?
+			TAG_SHARE_UNTOLD_MILLISECONDS : TAG_SHARE_UNANNOUNCED_MILLISECONDS);
+	}
 	/* (a client told the host's share, which it has not got and has not
 	begun to download yet: share v2's manifest coming, or its ask for the
 	tags it needs not answered. A game in progress would load its level at
 	once, without them. Once the download begins, map sharing holds the
 	players as for a map; and a host that never answers is waited for a
-	while alone) */
-	return network_game_distributed_client() && remote->active && game_takes(game) &&
-		!network_replay_playing() && !playing() && strcmp(tag_multiplayer.asked_id, remote->id) &&
-		!port_tag_profiles_shared_present(remote->id) &&
-		!elapsed(tag_multiplayer.remote_at, system_milliseconds(), TAG_SHARE_HOLD_MILLISECONDS);
+	while alone, from when it was told the share or, later, asked for the
+	tags: finding which it needs can take this machine a while) */
+	if (!remote->active || !strcmp(tag_multiplayer.asked_id, remote->id) ||
+		port_tag_profiles_shared_present(remote->id))
+	{
+		return FALSE;
+	}
+	since = tag_multiplayer.remote_at;
+	tag_share2_client_asking(&since);
+	return !elapsed(since, now, TAG_SHARE_HOLD_MILLISECONDS);
 }
 
 char const *tag_multiplayer_stock_key(
@@ -1242,6 +1274,7 @@ void tag_multiplayer_update(
 	{
 		csmemset(&tag_multiplayer.remote, 0, sizeof(tag_multiplayer.remote));
 		tag_multiplayer.remote_heard = FALSE;
+		tag_multiplayer.untold_timing = FALSE;
 		tag_multiplayer.asked_id[0] = 0;
 		csmemset(tag_multiplayer.told_address, 0, sizeof(tag_multiplayer.told_address));
 		/* (the next game hosted reads its settings again: a share of the

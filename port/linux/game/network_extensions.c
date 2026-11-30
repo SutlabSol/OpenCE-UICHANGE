@@ -661,6 +661,12 @@ boolean network_extension_host_has(
 	return client.capabilities.versions[index] >= version && client.capabilities.versions[index] != 0;
 }
 
+boolean network_extensions_host_announced(
+	void)
+{
+	return client.announced;
+}
+
 boolean network_extension_host_requires(
 	char const *key)
 {

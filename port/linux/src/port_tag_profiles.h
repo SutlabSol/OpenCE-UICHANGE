@@ -215,6 +215,12 @@ void port_tag_profiles_owner_set(const char *public_id, const char *private_code
 taken when first wanted and kept in the meta until its file changes. 0 for a
 stock tag, or one whose bundle cannot be read (digits "") */
 int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size);
+/* a downloaded profile's tag given the fingerprint the host's manifest told
+of it (32 hex digits), its bundle being the host's: not hashed again when
+first wanted. Kept in memory until port_tag_profiles_meta_save writes the
+profile's meta. 0 if it is not such a tag, or the digits are not one */
+int port_tag_profiles_tag_fingerprint_seed(long profile, long tag, const char *digits);
+int port_tag_profiles_meta_save(long profile);
 /* where a tag came from: `source` "custom" (a Custom Edition map), "stock"
 (the campaign's), "mcc" (an MCC map) or "unknown"; the map's file name, its
 version (8 hex digits, map_share_hash_version's), its share hash (64 hex

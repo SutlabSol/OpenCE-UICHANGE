@@ -77,6 +77,10 @@ boolean network_extension_host_has(
 	unsigned short version);
 boolean network_extension_host_requires(
 	char const *key);
+/* the client: whether the host announced its capabilities (a host of this
+build's kind: one that tells its Tag Injector share too) */
+boolean network_extensions_host_announced(
+	void);
 
 /* ---------- data for a capability (kind 2: the key, then its bytes)
 

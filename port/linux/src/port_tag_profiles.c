@@ -97,6 +97,7 @@ beginning with a dot).
 #include "monocypher.h"
 
 #include <SDL3/SDL.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2879,6 +2880,35 @@ int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsi
 	}
 	text_copy(digits, size, record->data);
 	return 1;
+}
+
+int port_tag_profiles_tag_fingerprint_seed(long profile, long tag, const char *digits)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+	int index;
+
+	if (!record || !digits || !port_tag_profiles_downloaded(profile) || !strcmp(record->source, "stock") ||
+		port_tag_profiles_tag_is_stock(profile, tag) || strlen(digits) != PORT_TAG_META_FINGERPRINT_DIGITS)
+	{
+		return 0;
+	}
+	for (index = 0; index < PORT_TAG_META_FINGERPRINT_DIGITS; index++)
+	{
+		if (!isxdigit((unsigned char)digits[index]))
+			return 0;
+	}
+	text_copy(record->data, sizeof(record->data), digits);
+	return 1;
+}
+
+int port_tag_profiles_meta_save(long profile)
+{
+	char path[MAXIMUM_PATH_LENGTH];
+
+	if (profile < 0 || profile >= port_tag_profiles.profile_count)
+		return 0;
+	profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
+	return port_tag_meta_write(&port_tag_profiles.profiles[profile].meta, path);
 }
 
 int port_tag_profiles_tag_source_set(long profile, long tag, const char *source, const char *map_file,
