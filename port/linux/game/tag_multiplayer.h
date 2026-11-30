@@ -100,6 +100,12 @@ and told to each client in the lobby and in game; a client's download of
 it asked for */
 void tag_multiplayer_update(
 	void);
+/* (a client) whether its players wait to join the host's game: told the
+host's share, it has not got it and its download has not begun (share v2
+still deciding which tags it needs), for 30 seconds at most
+(map_share_holds_players) */
+boolean tag_multiplayer_client_holds_players(
+	void);
 /* (the host) whether its game plays a multiplayer profile (one was chosen
 for it, on one of the game's own multiplayer maps, whether or not its share
 could be made): a modded game, which builds without the mod cannot play

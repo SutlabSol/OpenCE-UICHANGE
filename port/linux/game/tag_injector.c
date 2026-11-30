@@ -172,7 +172,13 @@ enum
 #endif
 	/* the weapons tag_injector_tag_objective remembers */
 	OBJECTIVE_KNOWN_TAGS = 256,
+#if defined(HALO_ANDROID) || defined(HALO_SWITCH) || defined(HALO_PS5) || defined(HALO_WEB)
+	/* (their vertex buffers' memory too is half a desktop's: a browser's ran
+	out at 256 bundles of a big profile, The Library's level among them) */
+	MAXIMUM_INJECTED_BUNDLES = 128,
+#else
 	MAXIMUM_INJECTED_BUNDLES = 256,
+#endif
 	/* the most first-person hands a map's globals name */
 	MAXIMUM_MENU_HANDS = 16,
 	/* the tags of a level, as datum indices count them */
@@ -5546,8 +5552,10 @@ long tag_injector_tags_load(
 	tag_injector_level.grown_instances = malloc((unsigned long)existing * sizeof(*instances));
 	if (!tag_injector_level.grown_instances)
 	{
-		level_bundles_free();
+		/* (the models' parts first: they are in the bundles' memory, which
+		their buffers' deletes write) */
 		custom_edition_injected_models_dispose();
+		level_bundles_free();
 		return 0;
 	}
 	memcpy(tag_injector_level.grown_instances, instances, (unsigned long)existing * sizeof(*instances));

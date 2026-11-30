@@ -656,6 +656,10 @@ char const *cache_files_map_directory(
 			60,
 			data_00316820[directory_index],
 			"no valid map directory exists");
+		/* port: the default's, not NULL, when none was found (the release
+		build goes on past the assert): its callers make paths of it */
+		if (!data_00316820[directory_index])
+			map_directory = "d:\\maps\\";
 	}
 
 	return map_directory;

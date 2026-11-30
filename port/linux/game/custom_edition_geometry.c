@@ -1359,6 +1359,8 @@ static boolean injected_model_convert(
 	struct model_vertex_compressed *vertices;
 	word *strips;
 	boolean success;
+	long first_part;
+	long first_palette;
 
 	/* (its strips at their offsets in model_data itself) */
 	csmemset(&report, 0, sizeof(report));
@@ -1402,12 +1404,30 @@ static boolean injected_model_convert(
 	globals->injected_geometry_count++;
 	vertices = (struct model_vertex_compressed *)injected->geometry;
 	strips = (word *)(vertices + totals.vertex_count);
+	first_part = globals->injected.part_count;
+	first_palette = globals->injected.palette_count;
 	success = custom_edition_model_convert(model, &report, model_data, scratch, &vertices, &strips,
 		&globals->injected);
 	free(scratch);
 	if (!success)
 	{
+		long part_index;
+
 		error(_error_silent, "tag injector: cannot make the buffers of the model '%s'", name);
+		/* (the parts it made before the one that failed let go, and out of
+		the lists: the model is left out, and its bundle's tags with it. Kept,
+		their buffers took the memory the next models need (a browser's, a
+		phone's), and the list named parts of a tag never played) */
+		for (part_index = first_part; part_index < globals->injected.part_count; part_index++)
+		{
+			rasterizer_triangle_buffer_delete(&globals->injected.parts[part_index]->triangle_buffer);
+			rasterizer_vertex_buffer_delete(&globals->injected.parts[part_index]->vertex_buffer);
+		}
+		globals->injected.part_count = first_part;
+		globals->injected.palette_count = first_palette;
+		globals->injected_geometry_count--;
+		geometry_free(injected->geometry, injected->contiguous);
+		injected->geometry = NULL;
 	}
 
 	return success;

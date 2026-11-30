@@ -157,6 +157,8 @@ enum
 	/* the machines the host tells, and how often it tells each again */
 	TAG_SHARE_MACHINES = HALO_PORT_MAXIMUM_NETWORK_MACHINES,
 	TAG_SHARE_RETELL_MILLISECONDS = 10000,
+	/* (a client's players held while its share's download has not begun, at most) */
+	TAG_SHARE_HOLD_MILLISECONDS = 30000,
 	/* a share is made this long after what it is made of last changed (not
 	for each profile Server Setup's TAG PROFILE passes over) */
 	TAG_SHARE_SETTLE_MILLISECONDS = 1500,
@@ -310,6 +312,8 @@ static struct
 	download */
 	struct share remote;
 	boolean remote_heard;
+	/* (when the host told the share: tag_multiplayer_client_holds_players) */
+	unsigned long remote_at;
 	char asked_id[TAG_MULTIPLAYER_ID_DIGITS + 1];
 	/* (the host) the multiplayer profile its game plays, or a co-op game's
 	campaign profile or profile the randomizer plays (game_kind; its file's
@@ -951,6 +955,24 @@ static void client_update(
 
 /* ---------- public code */
 
+boolean tag_multiplayer_client_holds_players(
+	void)
+{
+	struct network_game *game = network_game_get_game();
+	struct share const *remote = &tag_multiplayer.remote;
+
+	/* (a client told the host's share, which it has not got and has not
+	begun to download yet: share v2's manifest coming, or its ask for the
+	tags it needs not answered. A game in progress would load its level at
+	once, without them. Once the download begins, map sharing holds the
+	players as for a map; and a host that never answers is waited for a
+	while alone) */
+	return network_game_distributed_client() && remote->active && game_takes(game) &&
+		!network_replay_playing() && !playing() && strcmp(tag_multiplayer.asked_id, remote->id) &&
+		!port_tag_profiles_shared_present(remote->id) &&
+		!elapsed(tag_multiplayer.remote_at, system_milliseconds(), TAG_SHARE_HOLD_MILLISECONDS);
+}
+
 char const *tag_multiplayer_stock_key(
 	short weapon)
 {
@@ -1340,6 +1362,7 @@ void tag_multiplayer_handle_message(
 	remote->size = message.share.size;
 	share_id(remote->hash, remote->id);
 	tag_multiplayer.remote_heard = TRUE;
+	tag_multiplayer.remote_at = system_milliseconds();
 	error(_error_silent, "tag multiplayer: the host plays the tags of its share %s (%lu bytes)%s%s", remote->id,
 		remote->size, remote->kind == _share_randomizer ? " in the randomizer's pools" :
 			remote->kind == _share_forge ? " for Forge" :

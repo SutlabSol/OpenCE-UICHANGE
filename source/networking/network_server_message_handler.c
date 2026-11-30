@@ -279,6 +279,10 @@ boolean map_share_handles_message(word const *message, word size);
 /* port/linux/game/mcc_share.c's: MCC package sharing, in the lobby too */
 boolean mcc_share_game_handles_message(word const *message, word size);
 void mcc_share_game_handle_message(long machine_index, word const *message, word size, boolean from_stream);
+/* port/linux/game/tag_share2.c's: share v2's (a client's ask for the tags
+of the host's share it has not got), in the lobby too */
+boolean tag_share2_handles_message(word const *message, word size);
+void tag_share2_handle_message(long machine_index, word const *data, word size, boolean from_stream);
 #include "mcc_load_network.h" /* port: MCC send-only loading progress */
 #include "mcc_admission.h" /* port: MCC validation before players and precaching */
 #include "mcc_ui_teams.h" /* port: port/linux/game/mcc_ui_teams.c */
@@ -1608,6 +1612,22 @@ boolean network_game_server_handle_client_message(
 					{
 						network_game_server_client_machine_heard(server, machine);
 						mcc_share_game_handle_message(machine_index, message, message_buffer_size, TRUE);
+					}
+					break;
+				}
+				/* (port: the Tag Injector share v2's, the same way: a client
+				asks which of the share's tags it needs before it loads, in
+				the lobby or joining a game in progress, and was refused
+				until it had loaded: tag_share2.c) */
+				if (tag_share2_handles_message(message, message_buffer_size))
+				{
+					long machine_index;
+
+					if (network_game_server_client_machine_is_joined_to_game(server, machine) &&
+						network_game_server_get_client_machine(server, machine, &machine_index))
+					{
+						network_game_server_client_machine_heard(server, machine);
+						tag_share2_handle_message(machine_index, message, message_buffer_size, TRUE);
 					}
 					break;
 				}

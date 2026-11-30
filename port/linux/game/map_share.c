@@ -2164,6 +2164,10 @@ static boolean map_share_holds_players_unlocked(
 	/* (MCC package sharing's download: mcc_share.c) */
 	if (mcc_share_game_holds_players())
 		return TRUE;
+	/* (the host's Tag Injector share before its download begins:
+	tag_multiplayer.c) */
+	if (tag_multiplayer_client_holds_players())
+		return TRUE;
 	/* (a client whose host has not named the game's map yet: whether this
 	machine has it is not known, and a game in progress would start it at
 	once. Asking: whether the game is in progress is not known yet) */

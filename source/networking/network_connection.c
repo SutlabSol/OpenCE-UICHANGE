@@ -1682,6 +1682,18 @@ static boolean network_connection_idle_server_reliable_endpoint(
 	return success;
 }
 
+/* port: this machine's own stall (a frame this long, between two idles of
+its connections: a share of the Tag Injector's tags made, a big map read),
+after which its connections are not timed out for a while. Its peers'
+keep-alives wait in its sockets meanwhile, and a host's own client, on the
+loopback, timed out of the game it had just hosted */
+#define NETWORK_CONNECTION_LOCAL_STALL_MILLISECONDS 3000
+#define NETWORK_CONNECTION_STALL_GRACE_MILLISECONDS 5000
+static unsigned long network_connection_idled_at;
+static unsigned long network_connection_stall_grace_until;
+static unsigned long network_connection_stall_length;
+static boolean network_connection_stall_logged;
+
 boolean network_connection_idle(
 	struct network_connection *connection,
 	long timeout,
@@ -1698,6 +1710,15 @@ boolean network_connection_idle(
 		connection);
 
 	SET_FLAG(connection->flags, _connection_going_stale_bit, FALSE);
+	/* port: (this machine's stall, NETWORK_CONNECTION_LOCAL_STALL_MILLISECONDS) */
+	if (network_connection_idled_at &&
+		current_time - network_connection_idled_at > NETWORK_CONNECTION_LOCAL_STALL_MILLISECONDS)
+	{
+		network_connection_stall_grace_until = current_time + NETWORK_CONNECTION_STALL_GRACE_MILLISECONDS;
+		network_connection_stall_length = current_time - network_connection_idled_at;
+		network_connection_stall_logged = FALSE;
+	}
+	network_connection_idled_at = current_time;
 	if (timeout)
 	{
 		/* (differences, which the millisecond clock's wrap leaves right) */
@@ -1711,6 +1732,16 @@ boolean network_connection_idle(
 			timeout (ui_widget.c's network_game_paused_alone) */
 			if (network_game_paused_alone())
 			{
+				connection->last_keep_alive_time = current_time;
+			}
+			else if ((long)(network_connection_stall_grace_until - current_time) > 0)
+			{
+				if (!network_connection_stall_logged)
+				{
+					error(_error_silent, "network: this machine stalled for %lu ms: its connections are not "
+						"timed out for it", network_connection_stall_length);
+					network_connection_stall_logged = TRUE;
+				}
 				connection->last_keep_alive_time = current_time;
 			}
 			else if (global_connection_dont_timeout)
