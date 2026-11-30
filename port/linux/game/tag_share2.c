@@ -43,9 +43,12 @@ int port_tag_profiles_downloaded_identity(long profile, char const *id, char con
 /* network_distributed.c's */
 boolean network_distributed_server_send_to_machine_reliably(long machine_index, void *message, word size);
 boolean network_distributed_client_send_reliably(void *message, word size);
-/* tag_multiplayer.c's: an archive hashed as map sharing hashes it */
+/* tag_multiplayer.c's: an archive hashed as map sharing hashes it, and its
+pieces' hashes let go (the C library's allocation, not the game's: this file's
+free is cseries.h's debug_free, which would not find its header) */
 boolean tag_multiplayer_archive_hash(char const *host_path, byte *hash, unsigned long *size, byte **piece_hashes,
 	long *piece_count);
+void tag_multiplayer_archive_hash_free(byte *piece_hashes);
 unsigned long system_milliseconds(void);
 
 /* ---------- constants */
@@ -394,9 +397,8 @@ static void host_delta_requested(
 			error(_error_silent, "tag share: machine %ld asked for %d tags: %ld bundles, %lu bytes", machine_index,
 				request->count, built, offer.size);
 		}
-		/* (the game's free refuses NULL: cseries.h's match_free) */
-		if (piece_hashes)
-			free(piece_hashes);
+		/* (tag_multiplayer.c's allocator's, so freed there) */
+		tag_multiplayer_archive_hash_free(piece_hashes);
 	}
 	if (!offer.made)
 		error(_error_silent, "tag share: no delta for machine %ld: it downloads the share whole", machine_index);

@@ -493,6 +493,14 @@ boolean tag_multiplayer_archive_hash(
 	return share_hash(host_path, hash, size, piece_hashes, piece_count);
 }
 
+/* (tag_multiplayer_archive_hash's pieces' hashes are this file's C library
+allocation: a caller freeing them with the game's free corrupts its heap) */
+void tag_multiplayer_archive_hash_free(
+	byte *piece_hashes)
+{
+	free(piece_hashes);
+}
+
 /* of the profile the game plays (a multiplayer or campaign profile, or a
 profile the randomizer plays: its own index), the profile it plays, and its
 file's path ("": a profile the randomizer plays has none) */

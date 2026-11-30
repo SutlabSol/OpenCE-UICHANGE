@@ -803,8 +803,30 @@ static void crash_line(const char *format, ...)
 	write_to_error_file(line, 1);
 }
 
+/* the module an address is in, and how far in ("halo.exe+1e4b7a"; "?" when
+none is): a crash on a driver's or a library's own thread says whose */
+static void crash_module_of(DWORD address, char *text, size_t size)
+{
+	HMODULE module = NULL;
+	char path[MAX_PATH];
+	const char *name;
+	DWORD length;
+
+	if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		(LPCSTR)(uintptr_t)address, &module) || !module ||
+		!(length = GetModuleFileNameA(module, path, sizeof(path))) || length >= sizeof(path))
+	{
+		snprintf(text, size, "?");
+		return;
+	}
+	name = strrchr(path, '\\');
+	name = name ? name + 1 : path;
+	snprintf(text, size, "%s+%lx", name, (unsigned long)(address - (DWORD)(uintptr_t)module));
+}
+
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *exception)
 {
+	char module[MAX_PATH + 16];
 	static volatile LONG crashed_thread = 0;
 	EXCEPTION_RECORD *record = exception->ExceptionRecord;
 	CONTEXT *context = exception->ContextRecord;
@@ -829,6 +851,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *exception)
 		record->ExceptionCode, record->ExceptionAddress,
 		record->NumberParameters >= 2 ? (void *)record->ExceptionInformation[1] : NULL,
 		context->Eip, context->Ebp, context->Esp);
+	crash_module_of(context->Eip, module, sizeof(module));
+	crash_line("crash: in %s", module);
 	if (!IsBadReadPtr(stack, 6 * sizeof(DWORD)))
 	{
 		crash_line("crash: stack %08lx %08lx %08lx %08lx %08lx %08lx",
@@ -841,7 +865,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *exception)
 
 		for (depth = 0; depth < 32 && frame && !IsBadReadPtr(frame, 2 * sizeof(DWORD)); depth++)
 		{
-			crash_line("crash: called from %08lx", frame[1]);
+			crash_module_of(frame[1], module, sizeof(module));
+			crash_line("crash: called from %08lx (%s)", frame[1], module);
 			if ((const DWORD *)frame[0] <= frame)
 				break;
 			frame = (const DWORD *)frame[0];
