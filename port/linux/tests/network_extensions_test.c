@@ -153,6 +153,13 @@ void mcc_share_file_share_data(long machine_index, void const *payload, long siz
 	memcpy(data_bytes, payload, (size_t)(size < 64 ? size : 64));
 }
 
+void map_share_forge_delta_data(long machine_index, void const *payload, long size)
+{
+	(void)machine_index;
+	(void)payload;
+	(void)size;
+}
+
 boolean network_delta_host_holds(long machine_index)
 {
 	(void)machine_index;
@@ -237,7 +244,7 @@ static void test_announcement_bytes(void)
 	data = message_data(sent_to_machine);
 	size = message_data_size(sent_to_machine_size);
 	CHECK(!memcmp(data, "SLXT", 4));
-	CHECK(data[4] == 1 && data[5] == 0 && data[6] == 2);
+	CHECK(data[4] == 1 && data[5] == 0 && data[6] == CAPABILITY_COUNT);
 	CHECK(data[7] == strlen(NETWORK_CAPABILITY_CUSTOM_XBOX_MULTIPLAYER_MAPS));
 	CHECK(!memcmp(data + 8, NETWORK_CAPABILITY_CUSTOM_XBOX_MULTIPLAYER_MAPS, data[7]));
 	CHECK(data[8 + data[7]] == 1 && data[9 + data[7]] == 0);
@@ -247,12 +254,17 @@ static void test_announcement_bytes(void)
 	CHECK(data[11 + data[7]] == strlen(capabilities[0].missing_notice));
 	CHECK(!memcmp(data + 12 + data[7], capabilities[0].missing_notice, data[11 + data[7]]));
 	CHECK(data[size - 1] == NETWORK_EXTENSIONS_PACKET_TYPE);
-	/* the second, file_share_tcp: version 1, not required, no text */
+	/* the second, file_share_tcp, and the third, forge_base_delta: version 1, not required, no text */
 	{
 		long at = 12 + data[7] + data[11 + data[7]];
 
 		CHECK(data[at] == strlen(NETWORK_CAPABILITY_FILE_SHARE_TCP));
 		CHECK(!memcmp(data + at + 1, NETWORK_CAPABILITY_FILE_SHARE_TCP, data[at]));
+		CHECK(data[at + 1 + data[at]] == 1 && data[at + 2 + data[at]] == 0);
+		CHECK(data[at + 3 + data[at]] == 0 && data[at + 4 + data[at]] == 0);
+		at += 5 + data[at];
+		CHECK(data[at] == strlen(NETWORK_CAPABILITY_FORGE_BASE_DELTA));
+		CHECK(!memcmp(data + at + 1, NETWORK_CAPABILITY_FORGE_BASE_DELTA, data[at]));
 		CHECK(data[at + 1 + data[at]] == 1 && data[at + 2 + data[at]] == 0);
 		CHECK(data[at + 3 + data[at]] == 0 && data[at + 4 + data[at]] == 0);
 		CHECK(size == at + 5 + data[at] + 1);

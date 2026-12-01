@@ -27,6 +27,8 @@ build without it logs and drops.
 /* files over a connection of their own (port/android/host/host_file_share.c,
 docs/file_share_tcp_plan.md) */
 #define NETWORK_CAPABILITY_FILE_SHARE_TCP "file_share_tcp"
+/* trailer-only Forge map deltas reconstructed against a local base map (forge_delta.c) */
+#define NETWORK_CAPABILITY_FORGE_BASE_DELTA "forge_base_delta"
 
 /* ---------- prototypes/NETWORK_EXTENSIONS.C */
 

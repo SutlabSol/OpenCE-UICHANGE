@@ -96,12 +96,15 @@ struct capability
 /* mcc_share.c's: a capability's data from the host (machine_index NONE) or a
 client */
 void mcc_share_file_share_data(long machine_index, void const *payload, long size);
+/* map_share.c's: Forge base-map delta negotiation */
+void map_share_forge_delta_data(long machine_index, void const *payload, long size);
 
 static struct capability const capabilities[] =
 {
 	{ NETWORK_CAPABILITY_CUSTOM_XBOX_MULTIPLAYER_MAPS, 1,
 		"You need a client with support for custom OG Xbox multiplayer maps.", custom_xbox_multiplayer_maps_required },
 	{ NETWORK_CAPABILITY_FILE_SHARE_TCP, 1, "", NULL },
+	{ NETWORK_CAPABILITY_FORGE_BASE_DELTA, 1, "", NULL },
 };
 
 /* each capability's data handler (EXTENSIONS_KIND_DATA), or NULL */
@@ -109,6 +112,7 @@ static void (*const data_handlers[])(long machine_index, void const *payload, lo
 {
 	NULL,
 	mcc_share_file_share_data,
+	map_share_forge_delta_data,
 };
 typedef char data_handlers_match[sizeof(data_handlers) / sizeof(data_handlers[0]) ==
 	sizeof(capabilities) / sizeof(capabilities[0]) ? 1 : -1];

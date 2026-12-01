@@ -78,6 +78,7 @@ a part file to open) it leaves for that thread.
 #include "network_distributed.h"
 #include "cache_file_formats.h"
 #include "network_extensions.h"
+#include "forge_delta.h"
 #include "custom_edition_cache.h"
 #include "custom_edition_maps.h"
 #include "map_share.h"
@@ -477,6 +478,12 @@ struct download
 	short host_offer;
 	char archive_path[MAP_SHARE_PATH_SIZE];
 	unsigned long archive_rate;
+	/* Forge base-map trailer-only delta state */
+	boolean forge_delta_accepted;
+	byte forge_delta_hash[MAP_SHARE_HASH_BYTES];
+	byte forge_delta_full_hash[MAP_SHARE_HASH_BYTES];
+	char forge_delta_base_path[MAP_SHARE_PATH_SIZE];
+	char forge_delta_reconstruct_part[MAP_SHARE_PATH_SIZE];
 };
 
 /* whether a download is under way, from whichever source */
@@ -605,6 +612,10 @@ struct host_machine
 	/* published once since its offer (an offer's own publish, or the one
 	after its capabilities came) */
 	boolean file_connection_tried;
+	/* Forge base-map delta negotiation */
+	boolean forge_delta_waiting;
+	boolean forge_delta_active;
+	unsigned long forge_delta_offered_at;
 };
 
 /* the joiner's source on the host's file connection (fs_source_update) */
@@ -683,6 +694,20 @@ struct map_share_globals
 	boolean thread_running;
 	/* the joiner: the host's file connection as a source */
 	struct fs_source fs;
+	/* cached Forge base-map delta prepared by the host */
+	struct
+	{
+		boolean checked;
+		boolean available;
+		char map_path[MAP_SHARE_PATH_SIZE];
+		char delta_path[MAP_SHARE_PATH_SIZE];
+		char base_stem[64];
+		unsigned long base_size;
+		byte base_body_hash[MAP_SHARE_HASH_BYTES];
+		byte delta_hash[MAP_SHARE_HASH_BYTES];
+		byte full_hash[MAP_SHARE_HASH_BYTES];
+		short catalog_file;
+	} forge_delta_host;
 };
 
 /* ---------- globals */
@@ -788,6 +813,186 @@ static boolean elapsed(
 	unsigned long time)
 {
 	return (long)(now - since) >= (long)time;
+}
+
+/* ---------- Forge base-map trailer-only deltas (forge_delta.c) */
+
+enum
+{
+	FORGE_DELTA_MSG_OFFER = 1,
+	FORGE_DELTA_MSG_ACCEPT = 2,
+	FORGE_DELTA_MSG_DECLINE = 3,
+	FORGE_DELTA_OFFER_BYTES = 201,
+	FORGE_DELTA_REPLY_BYTES = 33,
+	FORGE_DELTA_WAIT_TIMEOUT_MS = 1500
+};
+
+static boolean forge_delta_find_base_map(
+	char const *stem,
+	char *out,
+	unsigned long cap)
+{
+	static char const *const formats[] = {
+		"d:\\maps\\%s.map",
+		CUSTOM_EDITION_MAP_DIRECTORY "%s.map",
+		"maps/%s.map",
+		"custom_maps/%s.map"
+	};
+	int i;
+
+	if (!forge_delta_validate_stem(stem) || !out || !cap)
+		return FALSE;
+	for (i = 0; i < (int)(sizeof(formats) / sizeof(formats[0])); i++)
+	{
+		FILE *f;
+
+		if (snprintf(out, cap, formats[i], stem) >= (int)cap)
+			continue;
+		f = fopen(out, "rb");
+		if (f)
+		{
+			fclose(f);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+static boolean forge_delta_host_prepare(
+	char const *full_path)
+{
+	struct map_share_globals *globals = &map_share_globals;
+	char base_path[MAP_SHARE_PATH_SIZE];
+	char stem[64];
+	unsigned long state_foff = 0;
+	unsigned long base_size = 0;
+	unsigned long delta_size = 0;
+
+	if (!full_path || !full_path[0])
+		return FALSE;
+	if (globals->forge_delta_host.checked && !csstrcmp(globals->forge_delta_host.map_path, full_path))
+		return globals->forge_delta_host.available;
+	csmemset(&globals->forge_delta_host, 0, sizeof(globals->forge_delta_host));
+	globals->forge_delta_host.checked = TRUE;
+	globals->forge_delta_host.catalog_file = NONE;
+	csstrncpy(globals->forge_delta_host.map_path, full_path, sizeof(globals->forge_delta_host.map_path) - 1);
+
+	if (!forge_delta_inspect_map(full_path, stem, sizeof(stem), &state_foff))
+		return FALSE;
+	if (!forge_delta_find_base_map(stem, base_path, sizeof(base_path)))
+		return FALSE;
+	snprintf(globals->forge_delta_host.delta_path, sizeof(globals->forge_delta_host.delta_path),
+		"%s_forge_delta.fgd1", CUSTOM_EDITION_MAP_DIRECTORY);
+	if (!forge_delta_extract(full_path, base_path, globals->forge_delta_host.delta_path,
+		globals->forge_delta_host.full_hash, globals->forge_delta_host.base_body_hash,
+		&base_size, &delta_size))
+		return FALSE;
+	if (!forge_delta_compute_hashes(globals->forge_delta_host.delta_path, 0, NULL,
+		globals->forge_delta_host.delta_hash, NULL))
+		return FALSE;
+	globals->forge_delta_host.catalog_file = map_share_file_hash(
+		globals->forge_delta_host.delta_path, _map_share_file_map);
+	if (globals->forge_delta_host.catalog_file == NONE)
+		return FALSE;
+	csstrncpy(globals->forge_delta_host.base_stem, stem, sizeof(globals->forge_delta_host.base_stem) - 1);
+	globals->forge_delta_host.base_size = base_size;
+	globals->forge_delta_host.available = TRUE;
+	error(_error_silent, "map sharing: Forge base delta ready for %s (%lu bytes, base %s)",
+		full_path, delta_size, stem);
+	return TRUE;
+}
+
+static void forge_delta_send_reply(
+	byte kind,
+	byte const delta_hash[MAP_SHARE_HASH_BYTES])
+{
+	byte reply[FORGE_DELTA_REPLY_BYTES];
+
+	reply[0] = kind;
+	csmemcpy(reply + 1, delta_hash, MAP_SHARE_HASH_BYTES);
+	network_extensions_send_data(NONE, NETWORK_CAPABILITY_FORGE_BASE_DELTA, reply, sizeof(reply));
+}
+
+void map_share_forge_delta_data(
+	long machine_index,
+	void const *payload,
+	long size)
+{
+	byte const *bytes = (byte const *)payload;
+
+	if (!bytes || size < 1)
+		return;
+	map_share_lock();
+	if (machine_index != NONE)
+	{
+		struct map_share_globals *globals = &map_share_globals;
+		if (machine_index >= 0 && machine_index < MAP_SHARE_MACHINES && size == FORGE_DELTA_REPLY_BYTES)
+		{
+			struct host_machine *machine = &globals->machines[machine_index];
+			if (machine->asked && machine->forge_delta_waiting)
+			{
+				if (bytes[0] == FORGE_DELTA_MSG_ACCEPT && globals->forge_delta_host.available &&
+					!csmemcmp(bytes + 1, globals->forge_delta_host.delta_hash, MAP_SHARE_HASH_BYTES))
+				{
+					short fi;
+					for (fi = 0; fi < machine->file_count; fi++)
+					{
+						if (machine->file_kinds[fi] == _map_share_file_map)
+						{
+							machine->catalog_files[fi] = globals->forge_delta_host.catalog_file;
+							machine->forge_delta_active = TRUE;
+							break;
+						}
+					}
+				}
+				machine->forge_delta_waiting = FALSE;
+			}
+		}
+		map_share_unlock();
+		return;
+	}
+	/* client receiving FGD1 offer from host */
+	if (bytes[0] == FORGE_DELTA_MSG_OFFER && size == FORGE_DELTA_OFFER_BYTES)
+	{
+		struct download *download = &map_share_globals.download;
+		char level_name[LEVEL_NAME_BYTES];
+		char base_stem[64];
+		char base_path[MAP_SHARE_PATH_SIZE];
+		unsigned long version;
+		unsigned long base_size;
+		unsigned long got_size = 0;
+		byte got_body_hash[MAP_SHARE_HASH_BYTES];
+
+		csmemcpy(level_name, bytes + 1, LEVEL_NAME_BYTES);
+		level_name[LEVEL_NAME_BYTES - 1] = 0;
+		version = get_long(bytes + 33);
+		csmemcpy(base_stem, bytes + 37, sizeof(base_stem));
+		base_stem[sizeof(base_stem) - 1] = 0;
+		base_size = get_long(bytes + 101);
+
+		if (!forge_delta_validate_stem(base_stem) || !download_active(download->state) ||
+			csstrcmp(download->level_name, level_name) || download->version != version)
+		{
+			forge_delta_send_reply(FORGE_DELTA_MSG_DECLINE, bytes + 137);
+			map_share_unlock();
+			return;
+		}
+		if (forge_delta_find_base_map(base_stem, base_path, sizeof(base_path)) &&
+			forge_delta_compute_hashes(base_path, base_size, got_body_hash, NULL, &got_size) &&
+			got_size == base_size && !csmemcmp(got_body_hash, bytes + 105, MAP_SHARE_HASH_BYTES))
+		{
+			download->forge_delta_accepted = TRUE;
+			csmemcpy(download->forge_delta_hash, bytes + 137, MAP_SHARE_HASH_BYTES);
+			csmemcpy(download->forge_delta_full_hash, bytes + 169, MAP_SHARE_HASH_BYTES);
+			csstrncpy(download->forge_delta_base_path, base_path, sizeof(download->forge_delta_base_path) - 1);
+			forge_delta_send_reply(FORGE_DELTA_MSG_ACCEPT, bytes + 137);
+		}
+		else
+		{
+			forge_delta_send_reply(FORGE_DELTA_MSG_DECLINE, bytes + 137);
+		}
+	}
+	map_share_unlock();
 }
 
 /* whether an address (host byte order) is internet play's (100.64.0.0/10) */
@@ -2319,7 +2524,9 @@ static void download_offered(
 			TEST_FLAG(offered, file->kind) || !file->size ||
 			file->size > (unsigned long)(file->kind == _map_share_file_map ? MAXIMUM_MAP_BYTES :
 			file->kind == _map_share_file_tags ? MAXIMUM_TAGS_BYTES : MAXIMUM_RESOURCE_MAP_BYTES) ||
-			(file->kind == _map_share_file_map && map_share_hash_version(file->hash) != download->version) ||
+			(file->kind == _map_share_file_map &&
+			!(download->forge_delta_accepted && !csmemcmp(file->hash, download->forge_delta_hash, MAP_SHARE_HASH_BYTES)) &&
+			map_share_hash_version(file->hash) != download->version) ||
 			(file->kind == _map_share_file_tags && csmemcmp(file->hash, download->tags_hash, MAP_SHARE_HASH_BYTES)))
 		{
 			download->file_count = index;
@@ -2334,8 +2541,14 @@ static void download_offered(
 			snprintf(file->final_path, sizeof(file->final_path), "%s%s.map", CUSTOM_EDITION_MAP_DIRECTORY, name);
 			if (GetFileAttributesA(file->final_path) != (unsigned long)-1)
 			{
+				byte const *name_hash = (download->forge_delta_accepted &&
+					!csmemcmp(file->hash, download->forge_delta_hash, MAP_SHARE_HASH_BYTES)) ?
+					download->forge_delta_full_hash : file->hash;
+				char full_digits[MAP_SHARE_NAME_DIGITS + 1];
+
+				map_share_hash_digits(name_hash, full_digits);
 				snprintf(file->final_path, sizeof(file->final_path), "%s%s_%s.map", CUSTOM_EDITION_MAP_DIRECTORY, name,
-					digits);
+					full_digits);
 			}
 		}
 		/* (the shared weapons in the Tag Injector's shared folder, by their
@@ -2349,7 +2562,17 @@ static void download_offered(
 			snprintf(file->final_path, sizeof(file->final_path), "%s%s.map", CUSTOM_EDITION_MAP_DIRECTORY,
 				resource_map_type_describe((enum resource_map_type)file->kind));
 		}
-		snprintf(file->part_path, sizeof(file->part_path), "%s.part", file->final_path);
+		if (file->kind == _map_share_file_map && download->forge_delta_accepted &&
+			!csmemcmp(file->hash, download->forge_delta_hash, MAP_SHARE_HASH_BYTES))
+		{
+			snprintf(download->forge_delta_reconstruct_part, sizeof(download->forge_delta_reconstruct_part),
+				"%s.part", file->final_path);
+			snprintf(file->part_path, sizeof(file->part_path), "%s.fgd1.part", file->final_path);
+		}
+		else
+		{
+			snprintf(file->part_path, sizeof(file->part_path), "%s.part", file->final_path);
+		}
 		file->have = calloc((unsigned long)(file->piece_count + 7) / 8, 1);
 		file->writing = calloc((unsigned long)(file->piece_count + 7) / 8, 1);
 		file->asked = calloc((unsigned long)file->piece_count, 1);
@@ -2717,6 +2940,7 @@ static void download_finish(
 	struct download *download = &map_share_globals.download;
 	char message[256];
 	short index;
+	boolean reconstructed_forge_delta = FALSE;
 
 	for (index = 0; index < download->file_count; index++)
 	{
@@ -2730,6 +2954,23 @@ static void download_finish(
 		/* (every piece written: nothing of it left with the writer) */
 		piece_writes_close(file->write_stream);
 		file->write_stream = NULL;
+		if (file->kind == _map_share_file_map && download->forge_delta_accepted &&
+			!csmemcmp(file->hash, download->forge_delta_hash, MAP_SHARE_HASH_BYTES))
+		{
+			boolean rebuilt = forge_delta_reconstruct(download->forge_delta_base_path, file->part_path,
+				download->forge_delta_reconstruct_part, download->forge_delta_full_hash) != 0;
+
+			DeleteFileA(file->part_path);
+			if (!rebuilt)
+			{
+				download_unfinish(index);
+				download_fail("The Forge map delta could not be reconstructed.");
+				return;
+			}
+			csstrncpy(file->part_path, download->forge_delta_reconstruct_part, sizeof(file->part_path) - 1);
+			csmemcpy(file->hash, download->forge_delta_full_hash, MAP_SHARE_HASH_BYTES);
+			reconstructed_forge_delta = TRUE;
+		}
 		/* (the shared weapons' archive named for its hash: one there is the
 		same, or a part of one) */
 		if (file->kind == _map_share_file_tags)
@@ -2778,6 +3019,8 @@ static void download_finish(
 	{
 		struct download_file *file = &download->files[index];
 
+		if (file->kind == _map_share_file_map && reconstructed_forge_delta)
+			continue;
 		map_share_file_hashed(file->final_path, file->kind, file->size, file->piece_hashes, file->piece_count,
 			file->hash);
 	}
@@ -4711,24 +4954,27 @@ static void host_sources(
 	word size;
 
 	csmemset(&message, 0, sizeof(message));
-	for (index = 0; index < MAP_SHARE_MACHINES && count < MAXIMUM_SOURCES; index++)
+	if (!globals->machines[machine_index].forge_delta_active)
 	{
-		struct distributed_map_share_source *entry = &message.entries[count];
-		unsigned long address = network_game_server_machine_address(index);
-
-		if (index == machine_index || index == local_machine || !address)
-			continue;
-		entry->machine_index = (byte)index;
-		entry->address = address;
-		if (address_internet(address))
+		for (index = 0; index < MAP_SHARE_MACHINES && count < MAXIMUM_SOURCES; index++)
 		{
-			if (!p2p_peer_key_hash(network_order(address), entry->identifier, entry->key_hash))
+			struct distributed_map_share_source *entry = &message.entries[count];
+			unsigned long address = network_game_server_machine_address(index);
+
+			if (index == machine_index || index == local_machine || !address)
 				continue;
-			entry->flags |= FLAG(_source_internet_bit);
+			entry->machine_index = (byte)index;
+			entry->address = address;
+			if (address_internet(address))
+			{
+				if (!p2p_peer_key_hash(network_order(address), entry->identifier, entry->key_hash))
+					continue;
+				entry->flags |= FLAG(_source_internet_bit);
+			}
+			if (map_share_machine_downloading(index) && !globals->machines[index].downloaded)
+				entry->flags |= FLAG(_source_downloading_bit);
+			count++;
 		}
-		if (map_share_machine_downloading(index) && !globals->machines[index].downloaded)
-			entry->flags |= FLAG(_source_downloading_bit);
-		count++;
 	}
 	size = (word)(sizeof(message.header) + sizeof(message.sources) + count * sizeof(message.entries[0]));
 	map_share_fill_header(&message.header, _distributed_message_map_share_sources, size);
@@ -4822,6 +5068,30 @@ static void host_request(
 	}
 	machine->asked = TRUE;
 	machine->downloading = TRUE;
+	machine->forge_delta_waiting = FALSE;
+	machine->forge_delta_active = FALSE;
+	if (TEST_FLAG(request->wanted, _map_share_file_map) &&
+		network_extension_agreed(machine_index, NETWORK_CAPABILITY_FORGE_BASE_DELTA, 1) &&
+		custom_edition_map_file_path(request->level_name, path) &&
+		forge_delta_host_prepare(path))
+	{
+		byte offer_buf[FORGE_DELTA_OFFER_BYTES];
+		csmemset(offer_buf, 0, sizeof(offer_buf));
+		offer_buf[0] = FORGE_DELTA_MSG_OFFER;
+		csmemcpy(offer_buf + 1, request->level_name, LEVEL_NAME_BYTES);
+		put_long(offer_buf + 33, (unsigned long)game->map.version);
+		csstrncpy((char *)(offer_buf + 37), map_share_globals.forge_delta_host.base_stem, 63);
+		put_long(offer_buf + 101, map_share_globals.forge_delta_host.base_size);
+		csmemcpy(offer_buf + 105, map_share_globals.forge_delta_host.base_body_hash, MAP_SHARE_HASH_BYTES);
+		csmemcpy(offer_buf + 137, map_share_globals.forge_delta_host.delta_hash, MAP_SHARE_HASH_BYTES);
+		csmemcpy(offer_buf + 169, map_share_globals.forge_delta_host.full_hash, MAP_SHARE_HASH_BYTES);
+		if (network_extensions_send_data(machine_index, NETWORK_CAPABILITY_FORGE_BASE_DELTA,
+			offer_buf, sizeof(offer_buf)))
+		{
+			machine->forge_delta_waiting = TRUE;
+			machine->forge_delta_offered_at = system_milliseconds();
+		}
+	}
 	error(_error_silent, "map sharing: machine #%ld asks for %s (files 0x%X)", machine_index, request->level_name,
 		(unsigned)request->wanted);
 	server_event_map_share(machine_index, request->level_name, "asked", 0, 0);
@@ -4885,6 +5155,12 @@ static void host_update(
 			boolean ready = TRUE;
 			boolean failed = FALSE;
 
+			if (machine->forge_delta_waiting)
+			{
+				if (!elapsed(machine->forge_delta_offered_at, now, FORGE_DELTA_WAIT_TIMEOUT_MS))
+					continue;
+				machine->forge_delta_waiting = FALSE;
+			}
 			for (file_index = 0; file_index < machine->file_count; file_index++)
 			{
 				struct map_share_file *file = map_share_file_get(machine->catalog_files[file_index]);
@@ -4910,6 +5186,7 @@ static void host_update(
 				struct map_share_file *file = map_share_file_get(machine->catalog_files[file_index]);
 
 				if (machine->file_kinds[file_index] == _map_share_file_map &&
+					!machine->forge_delta_active &&
 					(!game || map_share_hash_version(file->hash) != (unsigned long)game->map.version))
 				{
 					error(_error_silent, "map sharing: %s is not the game's version of its map (%08lx): not shared",
