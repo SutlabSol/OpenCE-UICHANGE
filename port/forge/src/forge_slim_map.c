@@ -21,8 +21,8 @@ made the new ones'; nothing else in it moves.
 #include "cseries/errors.h"
 #include "forge_slim_map.h"
 
-/* (the game's zlib, which deflates too: the port's is an inflater alone) */
-#include "../../../source/memory/zlib/zlib.h"
+/* Both inflate and deflate use the port's zlib 1.3.2 (z_ prefix via zlib_prefixed.h). */
+#include "zlib_prefixed.h"
 
 #undef malloc
 #undef realloc

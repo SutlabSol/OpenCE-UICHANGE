@@ -60,6 +60,7 @@ void *host_file_share_test_pointer(unsigned int address);
 #include "host_file_share_crypto.h"
 #include "host_mcc_hash.h"
 #include "posix.h"
+#include "../../third_party/zlib/zlib_prefixed.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -95,14 +96,22 @@ enum {
 	FS_TAG = 16,
 	FS_HEADER = 4,
 	FS_DATA_HEADER = 8,
+	FS_DATA_Z_HEADER = 12,
 	FS_WANT_SIZE = 12,
 	FS_FILES = 168,
 	/* (MCC transfers, and Custom Edition maps' joiners: a few at once) */
 	FS_SERVES = 16,
 	/* (the host: connections at once, of all its joiners, and of one
-	 * transfer) */
+	 * transfer; per-IP capped at FS_SESSION_CONNECTIONS so one peer cannot
+	 * exhaust all host connection slots) */
 	FS_HOST_CONNECTIONS = 32,
 	FS_SESSION_CONNECTIONS = 16,
+	FS_PER_IP_CONNECTIONS = 16,
+	FS_BACKOFF_SLOTS = 64,
+	FS_BACKOFF_BASE_MS = 500,
+	FS_BACKOFF_MAX_SHIFT = 6,
+	FS_CODEC_ZLIB = 1,
+	FS_ZLEVEL = 3,
 	FS_PATH = 1024,
 	FS_SOCKET_BUFFER = 4 << 20,
 	FS_FILE_BUFFER = 1 << 20,
@@ -125,6 +134,7 @@ enum {
 	FS_FRAME_END = 3,
 	FS_FRAME_READY = 4,
 	FS_FRAME_KEEP_ALIVE = 5,
+	FS_FRAME_DATA_Z = 6,
 	/* (a Custom Edition map's: map_share.c's pieces, BLAKE2b's) */
 	FS_PIECE_BYTES = 256 * 1024,
 	/* (sixteen connections a transfer, four on the Switch, whose socket
@@ -316,6 +326,7 @@ static int fs_connect(uint32_t address, unsigned port, unsigned long millisecond
 
 struct fs_channel {
 	int socket;
+	uint8_t codec;
 	struct fs_aead send_aead, receive_aead;
 	uint64_t sent, received;
 	unsigned char *plain;   /* FS_RECORD */
@@ -670,6 +681,17 @@ static struct {
 	unsigned long tokens_at;
 	int connections;
 	struct {
+		int used;
+		int socket;
+		uint32_t ip;
+	} active[FS_HOST_CONNECTIONS];
+	struct {
+		uint32_t ip;
+		int fails;
+		unsigned long blocked_until;
+		unsigned long last_seen;
+	} backoff[FS_BACKOFF_SLOTS];
+	struct {
 		int used, ready, ending;
 		uint32_t session;
 		unsigned char token[32];
@@ -696,6 +718,138 @@ static int serve_index(uint32_t session)
 		if (host.serves[i].used && !host.serves[i].ending && host.serves[i].session == session)
 			return i;
 	return -1;
+}
+
+/* (lock held) check whether `ip` is currently backed off after failed handshakes */
+static int backoff_is_blocked(uint32_t ip, unsigned long now)
+{
+	int i;
+
+	for (i = 0; i < FS_BACKOFF_SLOTS; i++) {
+		if (host.backoff[i].ip == ip && host.backoff[i].fails > 0 &&
+			(long)(host.backoff[i].blocked_until - now) > 0)
+			return 1;
+	}
+	return 0;
+}
+
+/* (lock held) record a failed handshake from `ip` and extend its cooldown */
+static void backoff_record_fail(uint32_t ip, unsigned long now)
+{
+	int i, free_slot = -1, oldest_slot = 0;
+
+	for (i = 0; i < FS_BACKOFF_SLOTS; i++) {
+		if (host.backoff[i].ip == ip) {
+			int shift = host.backoff[i].fails;
+
+			if (shift > FS_BACKOFF_MAX_SHIFT)
+				shift = FS_BACKOFF_MAX_SHIFT;
+			host.backoff[i].fails++;
+			host.backoff[i].blocked_until = now + ((unsigned long)FS_BACKOFF_BASE_MS << shift);
+			host.backoff[i].last_seen = now;
+			return;
+		}
+		if (!host.backoff[i].fails && free_slot < 0)
+			free_slot = i;
+		if ((long)(host.backoff[i].last_seen - host.backoff[oldest_slot].last_seen) < 0)
+			oldest_slot = i;
+	}
+	i = free_slot >= 0 ? free_slot : oldest_slot;
+	host.backoff[i].ip = ip;
+	host.backoff[i].fails = 1;
+	host.backoff[i].blocked_until = now + FS_BACKOFF_BASE_MS;
+	host.backoff[i].last_seen = now;
+}
+
+/* (lock held) clear any failed-handshake penalty once a session proves its token */
+static void backoff_clear(uint32_t ip)
+{
+	int i;
+
+	for (i = 0; i < FS_BACKOFF_SLOTS; i++) {
+		if (host.backoff[i].ip == ip) {
+			host.backoff[i].fails = 0;
+			host.backoff[i].blocked_until = 0;
+			return;
+		}
+	}
+}
+
+/* Deflate `raw_len` bytes using `strm` (initialized per-thread); returns
+ * compressed size (< raw_len), or 0 when incompressible / error. */
+static uint32_t fs_compress_chunk(z_stream *strm, int *strm_ready, unsigned char const *raw, uint32_t raw_len,
+	unsigned char *out, uint32_t out_cap)
+{
+	int rc;
+
+	if (raw_len < 64 || !out_cap)
+		return 0;
+	if (!*strm_ready) {
+		memset(strm, 0, sizeof(*strm));
+		if (z_deflateInit2(strm, FS_ZLEVEL, Z_DEFLATED, 15, 6, Z_DEFAULT_STRATEGY) != Z_OK)
+			return 0;
+		*strm_ready = 1;
+	} else if (z_deflateReset(strm) != Z_OK) {
+		return 0;
+	}
+	strm->next_in = (Bytef *)raw;
+	strm->avail_in = (uInt)raw_len;
+	strm->next_out = (Bytef *)out;
+	strm->avail_out = (uInt)out_cap;
+	rc = z_deflate(strm, Z_FINISH);
+	if (rc != Z_STREAM_END || strm->avail_in != 0)
+		return 0;
+	return out_cap - (uint32_t)strm->avail_out;
+}
+
+/* Decode an incoming FS_FRAME_DATA or FS_FRAME_DATA_Z record from `channel`.
+ * Writes decoded bytes if caller passes non-NULL `dst`? Instead validates
+ * header and places raw payload directly into `dst` (at least `raw_len <= max_dst`). */
+static int fs_decode_data_frame(struct fs_channel const *channel, long frame_size, unsigned expected_file,
+	uint32_t expected_offset, uint32_t max_dst, unsigned char *dst, uint32_t *out_len)
+{
+	*out_len = 0;
+	if (frame_size >= FS_DATA_HEADER && channel->plain[0] == FS_FRAME_DATA) {
+		long data = frame_size - FS_DATA_HEADER;
+
+		if (data <= 0 || (uint32_t)data > max_dst ||
+			get16(channel->plain + 2) != expected_file ||
+			get32(channel->plain + 4) != expected_offset)
+			return 0;
+		memcpy(dst, channel->plain + FS_DATA_HEADER, (size_t)data);
+		*out_len = (uint32_t)data;
+		return 1;
+	}
+	if (frame_size > FS_DATA_Z_HEADER && channel->plain[0] == FS_FRAME_DATA_Z) {
+		uint32_t raw_len, comp_len;
+		z_stream strm;
+		int rc;
+
+		if (!(channel->codec & FS_CODEC_ZLIB) || channel->plain[1] != FS_CODEC_ZLIB ||
+			get16(channel->plain + 2) != expected_file ||
+			get32(channel->plain + 4) != expected_offset)
+			return 0;
+		raw_len = get32(channel->plain + 8);
+		comp_len = (uint32_t)(frame_size - FS_DATA_Z_HEADER);
+		if (!raw_len || raw_len > max_dst || !comp_len || comp_len >= raw_len)
+			return 0;
+		memset(&strm, 0, sizeof(strm));
+		if (z_inflateInit(&strm) != Z_OK)
+			return 0;
+		strm.next_in = (Bytef *)(channel->plain + FS_DATA_Z_HEADER);
+		strm.avail_in = (uInt)comp_len;
+		strm.next_out = (Bytef *)dst;
+		strm.avail_out = (uInt)raw_len;
+		rc = z_inflate(&strm, Z_FINISH);
+		if (rc != Z_STREAM_END || strm.avail_in != 0 || strm.total_out != raw_len) {
+			z_inflateEnd(&strm);
+			return 0;
+		}
+		z_inflateEnd(&strm);
+		*out_len = raw_len;
+		return 1;
+	}
+	return 0;
 }
 
 /* (lock held) a serve let go once nothing uses it */
@@ -745,13 +899,17 @@ struct host_want {
 /* one joiner's connection */
 static void *host_connection_main(void *parameter)
 {
+	int conn_slot = (int)(intptr_t)parameter;
 	struct fs_channel channel;
 	unsigned char hello[FS_HELLO_SIZE], reply[FS_REPLY_SIZE], secret[32], token[32];
+	unsigned char *raw_buf = NULL;
+	z_stream deflate_strm;
+	int deflate_ready = 0;
 	struct host_want *wants = NULL;
-	int want_count = 0, want_at = 0, serve = -1, suite = 0, ended = 0;
+	int want_count = 0, want_at = 0, serve = -1, suite = 0, ended = 0, handshake_ok = 0;
 	FILE *file = NULL;
 	unsigned open_file = (unsigned)-1;
-	uint32_t file_offset = 0;
+	uint32_t file_offset = 0, peer_ip = 0;
 	volatile int const *stop = &host.stop_listening;
 	unsigned long quiet_since = fs_milliseconds(), began = fs_milliseconds();
 	uint64_t sent_here = 0;
@@ -760,14 +918,22 @@ static void *host_connection_main(void *parameter)
 	host_thread_place_on_helper_core();
 #endif
 	memset(&channel, 0, sizeof(channel));
-	channel.socket = (int)(intptr_t)parameter;
+	memset(&deflate_strm, 0, sizeof(deflate_strm));
+	pthread_mutex_lock(&host.lock);
+	channel.socket = host.active[conn_slot].socket;
+	peer_ip = host.active[conn_slot].ip;
+	pthread_mutex_unlock(&host.lock);
 	fs_socket_tune(channel.socket);
 	posix_socket_set_nonblocking(channel.socket, 1);
 	wants = malloc(sizeof(*wants) * FS_FILES * 2);
 	if (!wants || !fs_channel_buffers(&channel) ||
 		!fs_receive_all(channel.socket, hello, sizeof(hello), FS_HELLO_MILLISECONDS, stop) ||
-		memcmp(hello, fs_magic, 4) || hello[4] != FS_VERSION)
+		memcmp(hello, fs_magic, 4) || hello[4] != FS_VERSION) {
+		pthread_mutex_lock(&host.lock);
+		backoff_record_fail(peer_ip, fs_milliseconds());
+		pthread_mutex_unlock(&host.lock);
 		goto done;
+	}
 	memcpy(reply, fs_magic, 4);
 	reply[4] = FS_VERSION;
 	reply[5] = 0;
@@ -793,18 +959,32 @@ static void *host_connection_main(void *parameter)
 		if (!suite)
 			reply[6] = FS_RESULT_NO_SUITE;
 		reply[5] = (unsigned char)suite;
+		if (suite && (hello[6] & FS_CODEC_ZLIB)) {
+			channel.codec = FS_CODEC_ZLIB;
+			reply[7] = FS_CODEC_ZLIB;
+		}
 	}
 	fs_x25519_keypair(secret, reply + 8);
 	fs_random(reply + 40, 32);
 	if (!fs_send_all(channel.socket, reply, sizeof(reply), stop) || reply[6] != FS_RESULT_SERVED ||
-		!fs_channel_keys(&channel, 0, suite, secret, hello + 12, token, hello, reply))
+		!fs_channel_keys(&channel, 0, suite, secret, hello + 12, token, hello, reply)) {
+		if (reply[6] != FS_RESULT_BUSY) {
+			pthread_mutex_lock(&host.lock);
+			backoff_record_fail(peer_ip, fs_milliseconds());
+			pthread_mutex_unlock(&host.lock);
+		}
 		goto done;
+	}
 	fs_wipe(secret, sizeof(secret));
 	fs_wipe(token, sizeof(token));
 	channel.plain[0] = FS_FRAME_READY;
 	channel.plain[1] = channel.plain[2] = channel.plain[3] = 0;
 	if (!fs_channel_send(&channel, 4, stop))
 		goto done;
+	handshake_ok = 1;
+	pthread_mutex_lock(&host.lock);
+	backoff_clear(peer_ip);
+	pthread_mutex_unlock(&host.lock);
 	{
 		int first;
 
@@ -898,25 +1078,60 @@ static void *host_connection_main(void *parameter)
 				open_file = want->file;
 				file_offset = want->offset;
 			}
-			chunk = want->length < FS_RECORD - FS_DATA_HEADER ? want->length : FS_RECORD - FS_DATA_HEADER;
-			if (!host_take_tokens(FS_HEADER + FS_DATA_HEADER + chunk + FS_TAG, stop))
-				break;
-			channel.plain[0] = FS_FRAME_DATA;
-			channel.plain[1] = 0;
-			put16(channel.plain + 2, want->file);
-			put32(channel.plain + 4, want->offset);
-			if (fread(channel.plain + FS_DATA_HEADER, 1, chunk, file) != chunk) {
-				fs_log("file share: %s ended early", path);
-				goto done;
-			}
 			{
-				unsigned long sending_at = fs_milliseconds();
+				uint32_t max_chunk = (channel.codec & FS_CODEC_ZLIB) ?
+					(FS_RECORD - FS_DATA_Z_HEADER) : (FS_RECORD - FS_DATA_HEADER);
+				uint32_t comp_len = 0;
+				size_t frame_len = 0;
 
-				if (!fs_channel_send(&channel, FS_DATA_HEADER + chunk, stop))
+				chunk = want->length < max_chunk ? want->length : max_chunk;
+				if ((channel.codec & FS_CODEC_ZLIB) && chunk >= 64) {
+					if (!raw_buf)
+						raw_buf = malloc(FS_RECORD);
+					if (!raw_buf || fread(raw_buf, 1, chunk, file) != chunk) {
+						fs_log("file share: %s ended early", path);
+						goto done;
+					}
+					comp_len = fs_compress_chunk(&deflate_strm, &deflate_ready, raw_buf, chunk,
+						channel.plain + FS_DATA_Z_HEADER, chunk - 1);
+					if (comp_len > 0 && comp_len < chunk) {
+						channel.plain[0] = FS_FRAME_DATA_Z;
+						channel.plain[1] = FS_CODEC_ZLIB;
+						put16(channel.plain + 2, want->file);
+						put32(channel.plain + 4, want->offset);
+						put32(channel.plain + 8, chunk);
+						frame_len = FS_DATA_Z_HEADER + comp_len;
+					} else {
+						channel.plain[0] = FS_FRAME_DATA;
+						channel.plain[1] = 0;
+						put16(channel.plain + 2, want->file);
+						put32(channel.plain + 4, want->offset);
+						memcpy(channel.plain + FS_DATA_HEADER, raw_buf, chunk);
+						frame_len = FS_DATA_HEADER + chunk;
+					}
+				} else {
+					channel.plain[0] = FS_FRAME_DATA;
+					channel.plain[1] = 0;
+					put16(channel.plain + 2, want->file);
+					put32(channel.plain + 4, want->offset);
+					if (fread(channel.plain + FS_DATA_HEADER, 1, chunk, file) != chunk) {
+						fs_log("file share: %s ended early", path);
+						goto done;
+					}
+					frame_len = FS_DATA_HEADER + chunk;
+				}
+				if (!host_take_tokens(FS_HEADER + frame_len + FS_TAG, stop))
 					break;
-				pthread_mutex_lock(&host.lock);
-				fs_rate_sent(&host.rate, FS_HEADER + FS_DATA_HEADER + chunk + FS_TAG, fs_milliseconds() - sending_at);
-				pthread_mutex_unlock(&host.lock);
+				{
+					unsigned long sending_at = fs_milliseconds();
+
+					if (!fs_channel_send(&channel, frame_len, stop))
+						break;
+					pthread_mutex_lock(&host.lock);
+					fs_rate_sent(&host.rate, FS_HEADER + frame_len + FS_TAG,
+						fs_milliseconds() - sending_at);
+					pthread_mutex_unlock(&host.lock);
+				}
 			}
 			want->offset += chunk;
 			want->length -= chunk;
@@ -941,6 +1156,10 @@ static void *host_connection_main(void *parameter)
 	}
 done:
 	(void)began;
+	(void)handshake_ok;
+	if (deflate_ready)
+		z_deflateEnd(&deflate_strm);
+	free(raw_buf);
 	if (file)
 		fclose(file);
 	free(wants);
@@ -962,6 +1181,7 @@ done:
 		}
 		serve_release(serve);
 	}
+	host.active[conn_slot].used = 0;
 	host.connections--;
 	pthread_mutex_unlock(&host.lock);
 	return NULL;
@@ -977,6 +1197,8 @@ static void *host_listen_main(void *parameter)
 	while (!host.stop_listening) {
 		struct fs_sockaddr from;
 		int length = sizeof(from), socket, ready = fs_wait(listener, 200, 0);
+		int slot = -1, per_ip = 0, i;
+		unsigned long now;
 		pthread_t thread;
 		pthread_attr_t attributes;
 
@@ -985,19 +1207,35 @@ static void *host_listen_main(void *parameter)
 		socket = posix_socket_accept(listener, &from, &length);
 		if (socket < 0)
 			continue;
+		now = fs_milliseconds();
 		pthread_mutex_lock(&host.lock);
-		if (host.connections >= FS_HOST_CONNECTIONS) {
+		if (host.connections >= FS_HOST_CONNECTIONS || backoff_is_blocked(from.ip, now)) {
 			pthread_mutex_unlock(&host.lock);
 			posix_socket_close(socket);
 			continue;
 		}
+		for (i = 0; i < FS_HOST_CONNECTIONS; i++) {
+			if (host.active[i].used && host.active[i].ip == from.ip)
+				per_ip++;
+			else if (!host.active[i].used && slot < 0)
+				slot = i;
+		}
+		if (per_ip >= FS_PER_IP_CONNECTIONS || slot < 0) {
+			pthread_mutex_unlock(&host.lock);
+			posix_socket_close(socket);
+			continue;
+		}
+		host.active[slot].used = 1;
+		host.active[slot].socket = socket;
+		host.active[slot].ip = from.ip;
 		host.connections++;
 		pthread_mutex_unlock(&host.lock);
 		pthread_attr_init(&attributes);
 		pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-		if (pthread_create(&thread, &attributes, host_connection_main, (void *)(intptr_t)socket) != 0) {
+		if (pthread_create(&thread, &attributes, host_connection_main, (void *)(intptr_t)slot) != 0) {
 			posix_socket_close(socket);
 			pthread_mutex_lock(&host.lock);
+			host.active[slot].used = 0;
 			host.connections--;
 			pthread_mutex_unlock(&host.lock);
 		}
@@ -1317,7 +1555,8 @@ static int joiner_attempt(struct fs_channel *channel, uint32_t address, unsigned
 	memcpy(hello, fs_magic, 4);
 	hello[4] = FS_VERSION;
 	hello[5] = (unsigned char)fs_suites_here();
-	hello[6] = hello[7] = 0;
+	hello[6] = FS_CODEC_ZLIB;
+	hello[7] = 0;
 	put32(hello + 8, session);
 	fs_x25519_keypair(secret, hello + 12);
 	fs_random(hello + 44, 32);
@@ -1332,6 +1571,7 @@ static int joiner_attempt(struct fs_channel *channel, uint32_t address, unsigned
 	if ((reply[5] != FS_SUITE_AES256_GCM && reply[5] != FS_SUITE_CHACHA20_POLY1305) ||
 		!fs_channel_keys(channel, 1, reply[5], secret, reply + 8, token, hello, reply))
 		goto done;
+	channel->codec = (uint8_t)(reply[7] & FS_CODEC_ZLIB);
 	/* (what is wanted at once, before the READY) */
 	if (wants_size) {
 		memcpy(channel->plain, wants, wants_size);
@@ -1561,7 +1801,7 @@ static void *fetch_main(void *parameter)
 	}
 	pthread_mutex_unlock(&fetch.lock);
 	while (!fetch.stop && !fetch.abort) {
-		long size, data;
+		long size;
 
 		if (range < 0) {
 			unsigned empty_file;
@@ -1610,20 +1850,23 @@ static void *fetch_main(void *parameter)
 		}
 		size = fs_channel_receive(&channel, FS_IDLE_MILLISECONDS, &fetch.stop);
 		why = fetch.stop ? "stopped" : "the connection was lost";
-		if (size < FS_DATA_HEADER || channel.plain[0] != FS_FRAME_DATA)
+		if (size < FS_DATA_HEADER)
 			goto done;
-		data = size - FS_DATA_HEADER;
 		why = "the host sent something other than what was asked";
 		pthread_mutex_lock(&fetch.lock);
-		if (get16(channel.plain + 2) != fetch.files[fetch.ranges[range].index].file ||
-			get32(channel.plain + 4) != fetch.ranges[range].offset + fetch.ranges[range].received ||
-			(uint32_t)data > fetch.ranges[range].length - fetch.ranges[range].received) {
-			pthread_mutex_unlock(&fetch.lock);
-			goto done;
+		{
+			uint32_t decoded = 0;
+
+			if (!fs_decode_data_frame(&channel, size, fetch.files[fetch.ranges[range].index].file,
+				fetch.ranges[range].offset + fetch.ranges[range].received,
+				fetch.ranges[range].length - fetch.ranges[range].received,
+				fetch.ranges[range].buffer + fetch.ranges[range].received, &decoded)) {
+				pthread_mutex_unlock(&fetch.lock);
+				goto done;
+			}
+			fetch.ranges[range].received += decoded;
+			fetch.received += (uint64_t)decoded;
 		}
-		memcpy(fetch.ranges[range].buffer + fetch.ranges[range].received, channel.plain + FS_DATA_HEADER, (size_t)data);
-		fetch.ranges[range].received += (uint32_t)data;
-		fetch.received += (uint64_t)data;
 		if (fetch.ranges[range].received == fetch.ranges[range].length) {
 			fetch.ranges[range].state = RANGE_DONE;
 			range = -1;
@@ -1973,26 +2216,25 @@ static void *pieces_main(void *parameter)
 		if (ready < 0)
 			goto done;
 		if (ready > 0) {
-			long size = fs_channel_receive(&channel, FS_IDLE_MILLISECONDS, &pieces.stop), data;
+			long size = fs_channel_receive(&channel, FS_IDLE_MILLISECONDS, &pieces.stop);
 			int slot;
+			uint32_t decoded = 0;
 
 			why = pieces.stop ? "stopped" : "the connection was lost";
-			if (size < FS_DATA_HEADER || channel.plain[0] != FS_FRAME_DATA)
+			if (size < FS_DATA_HEADER)
 				goto done;
-			data = size - FS_DATA_HEADER;
 			why = "the host sent something other than what was asked";
 			pthread_mutex_lock(&pieces.lock);
 			slot = pieces_oldest_sent(conn);
-			if (slot < 0 || get16(channel.plain + 2) != pieces.slots[slot].file ||
-				get32(channel.plain + 4) != pieces.slots[slot].offset + pieces.slots[slot].received ||
-				(uint32_t)data > pieces.slots[slot].length - pieces.slots[slot].received) {
+			if (slot < 0 || !fs_decode_data_frame(&channel, size, pieces.slots[slot].file,
+				pieces.slots[slot].offset + pieces.slots[slot].received,
+				pieces.slots[slot].length - pieces.slots[slot].received,
+				pieces.slots[slot].buffer + pieces.slots[slot].received, &decoded)) {
 				pthread_mutex_unlock(&pieces.lock);
 				goto done;
 			}
-			memcpy(pieces.slots[slot].buffer + pieces.slots[slot].received, channel.plain + FS_DATA_HEADER,
-				(size_t)data);
-			pieces.slots[slot].received += (uint32_t)data;
-			pieces.received += (uint64_t)data;
+			pieces.slots[slot].received += decoded;
+			pieces.received += (uint64_t)decoded;
 			if (pieces.slots[slot].received == pieces.slots[slot].length) {
 				unsigned char digest[32];
 

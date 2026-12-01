@@ -48,10 +48,8 @@ files are untrusted, and may come from elsewhere.
 #include <stdlib.h>
 #include <string.h>
 
-/* the game's zlib's (source/memory/zlib: its names are not prefixed, where
-zlib_prefixed.h makes this one z_compress2, which the port's has not got) */
-#undef compress2
-int compress2(Bytef *destination, uLongf *destination_length, const Bytef *source, uLong source_length, int level);
+/* Compression and inflation both use the port's zlib 1.3.2 (z_ prefix via
+zlib_prefixed.h). */
 
 /* ---------- constants */
 
@@ -498,17 +496,37 @@ makes them an eighth smaller: their stored size, and their flags */
 static unsigned long store_bytes(const unsigned char *bytes, unsigned long size, unsigned char **compressed,
 	unsigned long *capacity, unsigned long *flags)
 {
-	/* (zlib 1.1.3's bound: a thousandth more, and 12 bytes) */
-	unsigned long bound = size + size / 1000 + 64;
-	uLongf length = (uLongf)bound;
+	z_stream strm;
+	unsigned long bound;
+	int rc;
 
 	*flags = 0;
-	if (size < 64 || !buffer_room(compressed, capacity, bound) ||
-		compress2(*compressed, &length, bytes, (uLong)size, COMPRESSION_LEVEL) != Z_OK ||
-		(unsigned long)length > size - size / 8)
+	if (size < 64)
+		return size;
+	memset(&strm, 0, sizeof(strm));
+	if (deflateInit(&strm, COMPRESSION_LEVEL) != Z_OK)
+		return size;
+	bound = (unsigned long)deflateBound(&strm, (uLong)size);
+	if (!buffer_room(compressed, capacity, bound))
+	{
+		deflateEnd(&strm);
+		return size;
+	}
+	strm.next_in = (Bytef *)bytes;
+	strm.avail_in = (uInt)size;
+	strm.next_out = *compressed;
+	strm.avail_out = (uInt)bound;
+	if ((unsigned long)strm.avail_in != size || (unsigned long)strm.avail_out != bound)
+	{
+		deflateEnd(&strm);
+		return size;
+	}
+	rc = deflate(&strm, Z_FINISH);
+	deflateEnd(&strm);
+	if (rc != Z_STREAM_END || (unsigned long)strm.total_out > size - size / 8)
 		return size;
 	*flags = STORED_DEFLATED;
-	return (unsigned long)length;
+	return (unsigned long)strm.total_out;
 }
 
 /* inflates `stored_size` bytes into `size` at destination using strict streaming

@@ -10,6 +10,10 @@ from mcc_test_support import compile_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 GAME = ROOT / "port/linux/game"
+ZLIB_DIR = ROOT / "port/third_party/zlib"
+ZLIB_SOURCES = [ZLIB_DIR / name for name in ("adler32.c", "crc32.c", "deflate.c", "inffast.c", "inflate.c",
+                                             "inftrees.c", "trees.c", "uncompr.c", "zutil.c")]
+ZLIB_FLAGS = ("-DZ_PREFIX", "-Dz_errmsg=z_port_errmsg", "-I", str(ZLIB_DIR))
 SOURCES = [ROOT / "tools/tests/mcc_share_session.c", GAME / "mcc_share_stage.c", GAME / "mcc_share_session.c",
            GAME / "mcc_share_list.c", GAME / "mcc_share_rules.c", GAME / "mcc_package.c", GAME / "mcc_sha256.c",
            ROOT / "port/linux/src/posix_mcc_share.c"]
@@ -27,12 +31,30 @@ CASES = ["list", "admit", "manifest", "redirect", "stage_cancel", "stage_hash_an
          "verify_refused", "verify_invalid", "verify_metadata_failure", "verify_receipt_failure",
          "verify_install_failure", "verify_bind_failure", "window", "hashed_elsewhere", "hashed_elsewhere_fails",
          "external", "external_early", "external_late", "external_file", "external_file_late",
-         "external_file_abort"]
+         "external_file_abort",
+         "compress_transfer", "compress_incompressible", "compress_v1_host_fallback", "compress_v1_client_fallback",
+         "compress_disabled", "compress_zip_bomb", "compress_hostile"]
+
+
+def compile_zlib(work):
+    clang = shutil.which("clang")
+    if not clang:
+        pytest.skip("clang required")
+    flags = ["--target=i686-pc-windows-msvc", "-D_CRT_SECURE_NO_WARNINGS"] if sys.platform == "win32" else []
+    objs = []
+    for src in ZLIB_SOURCES:
+        obj = work / ("zlib_" + src.stem + ".o")
+        res = subprocess.run([clang, *flags, "-std=gnu11", *ZLIB_FLAGS, "-w", "-c", str(src), "-o", str(obj)],
+                             capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        objs.append(obj)
+    return objs
 
 
 @pytest.fixture(scope="module")
 def share_tool(tmp_path_factory):
-    return compile_tool(tmp_path_factory.mktemp("mcc-share-session"), SOURCES)
+    work = tmp_path_factory.mktemp("mcc-share-session")
+    return compile_tool(work, [*SOURCES, *compile_zlib(work)], extra_flags=ZLIB_FLAGS)
 
 
 def run_case(exe, case, work):
@@ -64,7 +86,8 @@ def test_share(share_tool, tmp_path, case):
     ("package.content_known=digest_known;", "package.content_known=1;", "admit"),
     # the joiner takes only what it asked for
     ("head->offset!=share->stage.written ||", "", "hostile_chunk"),
-    ("head->session!=share->session ||", "", "hostile_chunk"),
+    ("if (head->session!=share->session || head->file!=share->stage.current || head->offset!=share->stage.written ||",
+     "if (head->file!=share->stage.current || head->offset!=share->stage.written ||", "hostile_chunk"),
     # a package is hashed once, and again when a file's size changes
     ("if (host_hashed(share,transfer)) host_offer(share,transfer,0);", "if (0 && host_hashed(share,transfer)) host_offer(share,transfer,0);", "hashed_once"),
     ("if (size<=0 || (uint32_t)size!=share->hashed.files[i].size) return 0;", "if (size<=0) return 0;", "hashed_once"),
@@ -96,6 +119,11 @@ def test_share(share_tool, tmp_path, case):
     ("        stage_external_parts_delete(stage);\n    stage->external=0;", "    stage->external=0;", "external_file_abort"),
     # a file another writer has is taken only once it is whole and renamed
     ("    stage->owned[stage->current]=1;\n    stage->done+=file->size;", "    stage->done+=file->size;", "external_file_late"),
+    # zip-bomb and unnegotiated compressed chunk defenses must catch faults
+    ("if (rc!=Z_STREAM_END || strm.avail_in!=0 || strm.total_out!=expected) {",
+     "if (0 && (rc!=Z_STREAM_END || strm.avail_in!=0 || strm.total_out!=expected)) {", "compress_zip_bomb"),
+    ("if (!share_compress_enabled(share) || !(share->peer_codecs & MCC_SHARE_CODEC_ZLIB) ||",
+     "if (0 ||", "compress_hostile"),
 ])
 def test_negative_controls(tmp_path, before, after, case):
     """Each selected check must detect its intended fault in the real code."""
@@ -110,10 +138,10 @@ def test_negative_controls(tmp_path, before, after, case):
     for source in SOURCES:
         if source in changed:
             replaced = tmp_path / ("changed_" + source.name)
-            replaced.write_text(changed[source])
+            replaced.write_text(changed[source].replace("../../third_party/zlib/zlib_prefixed.h", "zlib_prefixed.h"))
             source = replaced
         sources.append(source)
-    exe = compile_tool(tmp_path, sources)
+    exe = compile_tool(tmp_path, [*sources, *compile_zlib(tmp_path)], extra_flags=ZLIB_FLAGS)
     result = run_case(exe, case, tmp_path / "work")
     assert result.returncode == 1, result.stderr
 
@@ -125,9 +153,11 @@ def test_sanitized(tmp_path):
     clang = shutil.which("clang")
     assert clang, "clang is required for the Linux security checks"
     exe = tmp_path / "sanitized"
+    zlib_objs = compile_zlib(tmp_path)
     result = subprocess.run([clang, "-D_GNU_SOURCE", "-std=gnu89", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
                              "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                             "-I", str(GAME), *map(str, SOURCES), "-o", str(exe)], capture_output=True, text=True)
+                             "-I", str(GAME), *ZLIB_FLAGS, *map(str, SOURCES), *map(str, zlib_objs),
+                             "-o", str(exe)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     for case in CASES:
         run = run_case(exe, case, tmp_path / ("work-" + case))

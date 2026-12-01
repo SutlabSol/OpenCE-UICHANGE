@@ -315,6 +315,13 @@ static void mcc_share_hash_cancel(void *user, int job)
 }
 #endif
 
+static int mcc_share_compress_enabled(
+	void *user)
+{
+	(void)user;
+	return config_boolean("network.map_share_compress");
+}
+
 /* ---------- two SlipstreamCE machines: the package over the host's own file
 connection (port/android/host/host_file_share.c, docs/file_share_tcp_plan.md),
 encrypted with a token the host gives the joiner over the game's connection
@@ -1400,6 +1407,7 @@ void mcc_share_game_update(
 		env.free_bytes = mcc_share_free_bytes;
 		env.offered = mcc_share_offered;
 		env.destination = mcc_share_destination;
+		env.compress_enabled = mcc_share_compress_enabled;
 		env.io.make_directory = mcc_share_io_make;
 		env.io.remove_directory = mcc_share_io_remove;
 		env.io.directory_exists = mcc_share_io_exists;

@@ -10,7 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 ZLIB_DIR = ROOT / "port/third_party/zlib"
-ZLIB_FILES = ("adler32.c", "crc32.c", "inffast.c", "inflate.c", "inftrees.c", "uncompr.c", "zutil.c")
+ZLIB_FILES = ("adler32.c", "crc32.c", "deflate.c", "inffast.c", "inflate.c", "inftrees.c", "trees.c", "uncompr.c", "zutil.c")
 
 TAG_FILE_SIG = 0x5254434F
 PACK_SIG = 0x5054434F
@@ -85,17 +85,6 @@ void port_tag_profiles_files_free(char **names, long count)
 {
 	(void)names;
 	(void)count;
-}
-
-/* Stub 1.1.3 compress2: tests construct deflated stores directly with Python zlib. */
-int compress2(unsigned char *dest, unsigned long *dest_len, const unsigned char *src, unsigned long src_len, int level)
-{
-	(void)dest;
-	(void)dest_len;
-	(void)src;
-	(void)src_len;
-	(void)level;
-	return -2;
 }
 
 int main(int argc, char **argv)
