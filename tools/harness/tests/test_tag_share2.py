@@ -23,7 +23,8 @@ def generated(fault=None):
     code = re.sub(r'^#include .*$', '', read('port/linux/game/tag_share2.c'), flags=re.M)
     # (its prototypes are the world's)
     code = re.sub(r'^(long|int|char const \*|void|boolean|unsigned long) (port_tag_profiles_|network_distributed_|'
-                  r'tag_multiplayer_archive_hash|system_milliseconds)[^;]*;\n(\t[^\n]*;\n)?', '', code, flags=re.M)
+                  r'tag_multiplayer_archive_hash|tag_publish_downloaded|system_milliseconds)[^;]*;\n(\t[^\n]*;\n)*',
+                  '', code, flags=re.M)
     if fault:
         before, after, _ = CONTROLS[fault]
         code = mutated(code, before, after)
@@ -33,7 +34,9 @@ def generated(fault=None):
     return (('under_test.inc', enum + '\n' + '\n'.join(prototypes) + '\n' + code), ('message_ids.inc', message_ids()))
 
 
-@pytest.mark.parametrize('case', ['parse', 'ask', 'none-of-it', 'bad'])
+@pytest.mark.parametrize('case', ['parse', 'ask', 'none-of-it', 'bad', 'dedup-dos', 'rate-limit',
+                                  'owner-mismatch', 'unreliable-downgrade', 'packed-flag',
+                                  'delta-too-large-fallback'])
 def test_case(case):
     status, output = run(build('tag_share2', generated(), ('-Wno-error',)), case)
     assert status == 0, output

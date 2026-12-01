@@ -2216,12 +2216,53 @@ long port_tag_profiles_shared_build(long profile, unsigned long group, const cha
 		shared.tags[shared.tag_count].options[tag_option_index("failed")][0] = 0;
 		shared.tag_count++;
 	}
-	/* (and the pack they share, with its index, as they are: none of it
-	compressed again) */
+	/* (and the pack they share, pruned to the shared tags via
+	port_tag_store_export_subset without decompressing or recompressing) */
 	if (shared.tag_count)
 	{
-		count += archive_entry_file(&entries[count], found, "tags.pack");
-		count += archive_entry_file(&entries[count], found, "tags.index");
+		char src_folder[MAXIMUM_PATH_LENGTH];
+		char staging[MAXIMUM_PATH_LENGTH];
+		const char **pack_files = calloc((size_t)(count ? count : 1), sizeof(*pack_files));
+		long pack_count = 0;
+		long entry_index;
+		int subset_ok = 0;
+
+		staging[0] = 0;
+		if (pack_files)
+		{
+			for (entry_index = 0; entry_index < count; entry_index++)
+			{
+				if (file_is_stored(entries[entry_index].name))
+					pack_files[pack_count++] = entries[entry_index].name;
+			}
+			if (pack_count > 0)
+			{
+				profile_path(found, NULL, src_folder, sizeof(src_folder));
+				port_tag_profiles_shared_path("sharebuild", staging, sizeof(staging));
+				folder_delete(staging);
+				posix_make_directory(staging);
+				subset_ok = port_tag_store_export_subset(src_folder, staging, pack_files, pack_count);
+			}
+			free(pack_files);
+		}
+		if (subset_ok)
+		{
+			char pack_path[MAXIMUM_PATH_LENGTH];
+			char index_path[MAXIMUM_PATH_LENGTH];
+
+			snprintf(pack_path, sizeof(pack_path), "%s/tags.pack", staging);
+			snprintf(index_path, sizeof(index_path), "%s/tags.index", staging);
+			count += archive_entry_path(&entries[count], "tags.pack", pack_path);
+			count += archive_entry_path(&entries[count], "tags.index", index_path);
+		}
+		else
+		{
+			if (staging[0])
+				folder_delete(staging);
+			staging[0] = 0;
+			count += archive_entry_file(&entries[count], found, "tags.pack");
+			count += archive_entry_file(&entries[count], found, "tags.index");
+		}
 		/* (and the multiplayer or campaign profile played, which a client
 		takes a copy of) */
 		if (multiplayer && multiplayer[0])
@@ -2229,16 +2270,32 @@ long port_tag_profiles_shared_build(long profile, unsigned long group, const cha
 		if (campaign && campaign[0])
 			count += archive_entry_path(&entries[count], SHARED_CAMPAIGN_FILE, campaign);
 		text = profile_text(&shared);
+		written = text != NULL;
+		if (written)
+		{
+			memset(&entries[count], 0, sizeof(entries[count]));
+			text_copy(entries[count].name, sizeof(entries[count].name), "profile.toml");
+			entries[count].bytes = text;
+			entries[count].size = (unsigned long)strlen(text);
+			count++;
+			written = archive_write(entries, count, archive);
+		}
+		if (staging[0])
+			folder_delete(staging);
 	}
-	written = text != NULL;
-	if (written)
+	else
 	{
-		memset(&entries[count], 0, sizeof(entries[count]));
-		text_copy(entries[count].name, sizeof(entries[count].name), "profile.toml");
-		entries[count].bytes = text;
-		entries[count].size = (unsigned long)strlen(text);
-		count++;
-		written = archive_write(entries, count, archive);
+		text = profile_text(&shared);
+		written = text != NULL;
+		if (written)
+		{
+			memset(&entries[count], 0, sizeof(entries[count]));
+			text_copy(entries[count].name, sizeof(entries[count].name), "profile.toml");
+			entries[count].bytes = text;
+			entries[count].size = (unsigned long)strlen(text);
+			count++;
+			written = archive_write(entries, count, archive);
+		}
 	}
 	free(text);
 	free(entries);
@@ -2291,7 +2348,8 @@ static int archive_unpack(const char *archive, const char *id, int baked)
 		unpacked = names[index] && fread(names[index], 1, length, stream) == length && fread(field, 1, 4, stream) == 4 &&
 			archive_name_valid(names[index]);
 		sizes[index] = unpacked ? archive_get_long(field) : 0;
-		unpacked = unpacked && sizes[index] <= MAXIMUM_ARCHIVE_FILE_SIZE && total + sizes[index] >= total;
+		unpacked = unpacked && sizes[index] <= MAXIMUM_ARCHIVE_FILE_SIZE &&
+			total + sizes[index] >= total && total + sizes[index] <= MAXIMUM_ARCHIVE_FILE_SIZE;
 		total += sizes[index];
 	}
 	/* (each name once, and a profile among them) */
@@ -2825,15 +2883,49 @@ static struct port_tag_meta_tag *profile_meta_tag(long profile, long tag)
 	return entry ? port_tag_meta_tag_find(&found->meta, entry->group, entry->name, entry->map) : NULL;
 }
 
-int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size)
+static int bundle_fingerprint_compute(long profile, long tag, char *digits, unsigned long size)
 {
-	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
 	crypto_blake2b_ctx context;
 	unsigned char hash[PORT_TAG_META_FINGERPRINT_DIGITS / 2];
 	unsigned long bundle_size = 0;
 	unsigned long offset;
 	long handle;
 	int index;
+
+	if (!digits || size <= PORT_TAG_META_FINGERPRINT_DIGITS)
+		return 0;
+	handle = port_tag_profiles_bundle_open(profile, tag, &bundle_size);
+	if (handle < 0)
+	{
+		digits[0] = 0;
+		return 0;
+	}
+	crypto_blake2b_init(&context, sizeof(hash));
+	for (offset = 0; offset < bundle_size;)
+	{
+		unsigned char chunk[0x4000];
+		unsigned long count = bundle_size - offset < sizeof(chunk) ? bundle_size - offset :
+			(unsigned long)sizeof(chunk);
+
+		if (!port_tag_profiles_bundle_read_at(handle, offset, chunk, count))
+		{
+			port_tag_profiles_bundle_close(handle);
+			digits[0] = 0;
+			return 0;
+		}
+		crypto_blake2b_update(&context, chunk, count);
+		offset += count;
+	}
+	port_tag_profiles_bundle_close(handle);
+	crypto_blake2b_final(&context, hash);
+	for (index = 0; index < (int)sizeof(hash); index++)
+		snprintf(digits + 2 * index, 3, "%02x", hash[index]);
+	return 1;
+}
+
+int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
 
 	if (!digits || size <= PORT_TAG_META_FINGERPRINT_DIGITS || !record || !strcmp(record->source, "stock") ||
 		port_tag_profiles_tag_is_stock(profile, tag))
@@ -2844,41 +2936,46 @@ int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsi
 	}
 	if (!record->data[0])
 	{
+		char path[MAXIMUM_PATH_LENGTH];
+
 		/* (its bundle's bytes as it is read back, however it is kept) */
-		handle = port_tag_profiles_bundle_open(profile, tag, &bundle_size);
-		if (handle < 0)
+		if (!bundle_fingerprint_compute(profile, tag, record->data, sizeof(record->data)))
 		{
 			digits[0] = 0;
 			return 0;
 		}
-		crypto_blake2b_init(&context, sizeof(hash));
-		for (offset = 0; offset < bundle_size;)
-		{
-			unsigned char chunk[0x4000];
-			unsigned long count = bundle_size - offset < sizeof(chunk) ? bundle_size - offset :
-				(unsigned long)sizeof(chunk);
-
-			if (!port_tag_profiles_bundle_read_at(handle, offset, chunk, count))
-			{
-				port_tag_profiles_bundle_close(handle);
-				digits[0] = 0;
-				return 0;
-			}
-			crypto_blake2b_update(&context, chunk, count);
-			offset += count;
-		}
-		port_tag_profiles_bundle_close(handle);
-		crypto_blake2b_final(&context, hash);
-		for (index = 0; index < (int)sizeof(hash); index++)
-			snprintf(record->data + 2 * index, 3, "%02x", hash[index]);
-		{
-			char path[MAXIMUM_PATH_LENGTH];
-
-			profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
-			port_tag_meta_write(&port_tag_profiles.profiles[profile].meta, path);
-		}
+		profile_folder_path(&port_tag_profiles.profiles[profile], path, sizeof(path));
+		port_tag_meta_write(&port_tag_profiles.profiles[profile].meta, path);
 	}
 	text_copy(digits, size, record->data);
+	return 1;
+}
+
+int port_tag_profiles_tag_verify_fingerprint(long profile, long tag, const char *digits)
+{
+	struct port_tag_meta_tag *record = profile_meta_tag(profile, tag);
+	char actual[PORT_TAG_META_FINGERPRINT_DIGITS + 1];
+	int index;
+
+	if (!record || !digits || !port_tag_profiles_downloaded(profile) || !strcmp(record->source, "stock") ||
+		port_tag_profiles_tag_is_stock(profile, tag) || strlen(digits) != PORT_TAG_META_FINGERPRINT_DIGITS)
+		return 0;
+	for (index = 0; index < PORT_TAG_META_FINGERPRINT_DIGITS; index++)
+	{
+		if (!isxdigit((unsigned char)digits[index]))
+			return 0;
+	}
+	if (!bundle_fingerprint_compute(profile, tag, actual, sizeof(actual)))
+		return 0;
+	for (index = 0; index < PORT_TAG_META_FINGERPRINT_DIGITS; index++)
+	{
+		if (tolower((unsigned char)actual[index]) != tolower((unsigned char)digits[index]))
+		{
+			record->data[0] = 0;
+			return 0;
+		}
+	}
+	text_copy(record->data, sizeof(record->data), actual);
 	return 1;
 }
 
@@ -3063,8 +3160,8 @@ static void manifest_clean(char *destination, size_t size, const char *source)
 	}
 }
 
-long port_tag_profiles_share_manifest(const char *share_folder, const char *id, const char *owner, long revision,
-	int unreliable, const char *const *authors, int author_count, char *text, unsigned long text_size)
+long port_tag_profiles_share_manifest_from(long profile, const char *share_folder, const char *id, const char *owner,
+	long revision, int unreliable, const char *const *authors, int author_count, char *text, unsigned long text_size)
 {
 	char root[MAXIMUM_PATH_LENGTH];
 	char folder[MAXIMUM_FOLDER_LENGTH];
@@ -3095,7 +3192,22 @@ long port_tag_profiles_share_manifest(const char *share_folder, const char *id, 
 		char map[MAXIMUM_MAP_NAME_LENGTH];
 
 		group_text(tag->group, group);
-		if (tag->stock || !folder_bundle_fingerprint(folder_path, tag->file, digits))
+		digits[0] = 0;
+		if (!tag->stock)
+		{
+			int have_fingerprint = 0;
+
+			if (profile >= 0 && profile < port_tag_profiles.profile_count)
+			{
+				long src_tag = port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map);
+
+				if (src_tag >= 0)
+					have_fingerprint = port_tag_profiles_tag_fingerprint(profile, src_tag, digits, sizeof(digits));
+			}
+			if (!have_fingerprint && !folder_bundle_fingerprint(folder_path, tag->file, digits))
+				digits[0] = 0;
+		}
+		if (!digits[0])
 			text_copy(digits, sizeof(digits), "-");
 		manifest_clean(map, sizeof(map), tag->map);
 		manifest_clean(clean, sizeof(clean), tag->name);
@@ -3113,7 +3225,15 @@ long port_tag_profiles_share_manifest(const char *share_folder, const char *id, 
 	return (long)length;
 }
 
-long port_tag_profiles_share_delta_build(const char *share_folder, const long *tags, long count, const char *archive)
+long port_tag_profiles_share_manifest(const char *share_folder, const char *id, const char *owner, long revision,
+	int unreliable, const char *const *authors, int author_count, char *text, unsigned long text_size)
+{
+	return port_tag_profiles_share_manifest_from(-1, share_folder, id, owner, revision, unreliable, authors,
+		author_count, text, text_size);
+}
+
+static long share_delta_build_internal(const char *share_folder, const long *tags, long count, const char *archive,
+	int packed)
 {
 	char root[MAXIMUM_PATH_LENGTH];
 	char folder[MAXIMUM_FOLDER_LENGTH];
@@ -3121,6 +3241,9 @@ long port_tag_profiles_share_delta_build(const char *share_folder, const long *t
 	char building[MAXIMUM_PATH_LENGTH];
 	struct tag_profile shared;
 	struct archive_entry *entries;
+	const char **pack_files = NULL;
+	long pack_count = 0;
+	unsigned char *copy_buffer = NULL;
 	long entry_count = 0;
 	long bundles = 0;
 	long index;
@@ -3133,62 +3256,116 @@ long port_tag_profiles_share_delta_build(const char *share_folder, const long *t
 	snprintf(folder_path, sizeof(folder_path), "%s/%s", root, folder);
 	if (!profile_read(&shared, root, folder))
 		return -1;
-	entries = calloc((size_t)count + 4, sizeof(*entries));
-	if (!entries)
+	entries = calloc((size_t)count + 8, sizeof(*entries));
+	if (packed)
+		pack_files = calloc((size_t)(count ? count : 1), sizeof(*pack_files));
+	else
+		copy_buffer = malloc(0x10000);
+	if (!entries || (packed && !pack_files) || (!packed && !copy_buffer))
 	{
+		free(copy_buffer);
+		free(pack_files);
+		free(entries);
 		profile_dispose(&shared);
 		return -1;
 	}
-	/* (its bundles whole, written out first: a tag file's pixels are in the
-	pack, which a client has of its own) */
-	port_tag_profiles_shared_path("deltabuild", building, sizeof(building));
+	port_tag_profiles_shared_path(packed ? "deltabuild_packed" : "deltabuild_raw", building, sizeof(building));
 	folder_delete(building);
 	posix_make_directory(building);
 	for (index = 0; written && index < count; index++)
 	{
 		long tag = tags[index];
-		char name[32];
-		char path[MAXIMUM_PATH_LENGTH];
-		char digits[PORT_TAG_META_FINGERPRINT_DIGITS + 1];
+		long prev;
 
 		if (tag < 0 || tag >= shared.tag_count || shared.tags[tag].stock)
 			continue;
-		snprintf(name, sizeof(name), "%ld.tagbundle", tag);
-		snprintf(path, sizeof(path), "%s/%s", building, name);
-		if (file_is_stored(shared.tags[tag].file))
+		for (prev = 0; prev < index && tags[prev] != tag; prev++)
 		{
-			unsigned long size = 0;
-			long handle = port_tag_store_open(folder_path, shared.tags[tag].file, &size);
-			FILE *out = handle >= 0 ? fopen(path, "wb") : NULL;
-			unsigned long offset;
+		}
+		if (prev < index)
+			continue;
+		if (packed && file_is_stored(shared.tags[tag].file))
+		{
+			long existing;
 
-			written = out != NULL;
-			for (offset = 0; written && offset < size;)
+			for (existing = 0; existing < pack_count && strcmp(pack_files[existing], shared.tags[tag].file); existing++)
 			{
-				unsigned long part = size - offset < sizeof(port_tag_profiles.bounce) ? size - offset :
-					(unsigned long)sizeof(port_tag_profiles.bounce);
-
-				written = port_tag_store_read(handle, offset, port_tag_profiles.bounce, part) &&
-					fwrite(port_tag_profiles.bounce, 1, part, out) == part;
-				offset += part;
 			}
-			if (out)
-				written = fclose(out) == 0 && written;
-			if (handle >= 0)
-				port_tag_store_close(handle);
+			if (existing == pack_count)
+				pack_files[pack_count++] = shared.tags[tag].file;
+			bundles++;
 		}
 		else
 		{
-			char from[MAXIMUM_PATH_LENGTH];
+			char name[32];
+			char path[MAXIMUM_PATH_LENGTH];
 
-			snprintf(from, sizeof(from), "%s/%s", folder_path, shared.tags[tag].file);
-			written = file_copy(from, path);
+			snprintf(name, sizeof(name), "%ld.tagbundle", tag);
+			snprintf(path, sizeof(path), "%s/%s", building, name);
+			if (file_is_stored(shared.tags[tag].file))
+			{
+				unsigned long size = 0;
+				long handle = port_tag_store_open(folder_path, shared.tags[tag].file, &size);
+				FILE *out = handle >= 0 ? fopen(path, "wb") : NULL;
+				unsigned long offset;
+
+				written = out != NULL;
+				for (offset = 0; written && offset < size;)
+				{
+					unsigned long part = size - offset < 0x10000UL ? size - offset : 0x10000UL;
+
+					written = port_tag_store_read(handle, offset, copy_buffer, part) &&
+						fwrite(copy_buffer, 1, part, out) == part;
+					offset += part;
+				}
+				if (out)
+					written = fclose(out) == 0 && written;
+				if (handle >= 0)
+					port_tag_store_close(handle);
+			}
+			else
+			{
+				char from[MAXIMUM_PATH_LENGTH];
+
+				snprintf(from, sizeof(from), "%s/%s", folder_path, shared.tags[tag].file);
+				written = file_copy(from, path);
+			}
+			if (written && archive_entry_path(&entries[entry_count], name, path))
+			{
+				entry_count++;
+				bundles++;
+			}
 		}
-		(void)digits;
-		if (written && archive_entry_path(&entries[entry_count], name, path))
+	}
+	if (written && packed && pack_count > 0)
+	{
+		written = port_tag_store_export_subset(folder_path, building, pack_files, pack_count);
+		if (written)
 		{
-			entry_count++;
-			bundles++;
+			char path[MAXIMUM_PATH_LENGTH];
+
+			for (index = 0; index < pack_count; index++)
+			{
+				snprintf(path, sizeof(path), "%s/%s", building, pack_files[index]);
+				if (!archive_entry_path(&entries[entry_count], pack_files[index], path))
+				{
+					written = 0;
+					break;
+				}
+				entry_count++;
+			}
+			if (written)
+			{
+				snprintf(path, sizeof(path), "%s/tags.pack", building);
+				written = archive_entry_path(&entries[entry_count], "tags.pack", path);
+				if (written)
+					entry_count++;
+			}
+			if (written)
+			{
+				snprintf(path, sizeof(path), "%s/tags.index", building);
+				entry_count += archive_entry_path(&entries[entry_count], "tags.index", path);
+			}
 		}
 	}
 	/* (its profile.toml, and the multiplayer or campaign profile it plays) */
@@ -3205,9 +3382,22 @@ long port_tag_profiles_share_delta_build(const char *share_folder, const long *t
 	}
 	written = written && archive_write(entries, entry_count, archive);
 	folder_delete(building);
+	free(copy_buffer);
+	free(pack_files);
 	free(entries);
 	profile_dispose(&shared);
 	return written ? bundles : -1;
+}
+
+long port_tag_profiles_share_delta_build(const char *share_folder, const long *tags, long count, const char *archive)
+{
+	return share_delta_build_internal(share_folder, tags, count, archive, 0);
+}
+
+long port_tag_profiles_share_delta_build_packed(const char *share_folder, const long *tags, long count,
+	const char *archive)
+{
+	return share_delta_build_internal(share_folder, tags, count, archive, 1);
 }
 
 /* the profiles' downloaded one of an owner's id, and of a share's (NONE) */
@@ -3294,16 +3484,58 @@ static long profile_tag_of(const struct tag_profile *profile, unsigned long grou
 	return -1;
 }
 
+static int tagref_name_pick(const struct tag_profile *found, unsigned long group, const char *name,
+	char dst_names[][MAXIMUM_FILE_NAME_LENGTH], long allocated, char *out, size_t out_size)
+{
+	char group_name[5];
+	char base[MAXIMUM_FILE_NAME_LENGTH - 24];
+	const char *leaf;
+	int suffix;
+
+	group_text(group, group_name);
+	file_name_clean(group_name);
+	leaf = strrchr(name, '\\');
+	snprintf(base, sizeof(base), "%s", leaf ? leaf + 1 : name);
+	if (!file_name_clean(base))
+		snprintf(base, sizeof(base), "tag");
+	for (suffix = 1; suffix < 1000; suffix++)
+	{
+		long j;
+		int clash = 0;
+
+		if (suffix == 1)
+			snprintf(out, out_size, "%s.%s%s", base, group_name, PORT_TAG_STORE_EXTENSION);
+		else
+			snprintf(out, out_size, "%s %d.%s%s", base, suffix, group_name, PORT_TAG_STORE_EXTENSION);
+		if (profile_has_file(found, out))
+			continue;
+		for (j = 0; j < allocated; j++)
+		{
+			if (!strcmp(dst_names[j], out))
+			{
+				clash = 1;
+				break;
+			}
+		}
+		if (!clash)
+			return 1;
+	}
+	return 0;
+}
+
 int port_tag_profiles_downloaded_apply(long profile, const char *delta_id)
 {
 	char root[MAXIMUM_PATH_LENGTH];
 	char folder[MAXIMUM_FOLDER_LENGTH];
 	char delta_path[MAXIMUM_PATH_LENGTH];
 	char target_path[MAXIMUM_PATH_LENGTH];
+	char delta_pack_path[MAXIMUM_PATH_LENGTH];
+	struct posix_file_information pack_info;
 	struct tag_profile delta;
 	struct tag_profile *found;
 	long index;
 	int applied = 1;
+	int merged_packed = 0;
 	static const char *const settings_files[] = { SHARED_MULTIPLAYER_FILE, SHARED_CAMPAIGN_FILE };
 	size_t file;
 
@@ -3315,15 +3547,159 @@ int port_tag_profiles_downloaded_apply(long profile, const char *delta_id)
 	if (!profile_read(&delta, root, folder))
 		return 0;
 	port_tag_profiles.downloaded_writes = 1;
+	found = &port_tag_profiles.profiles[profile];
+	profile_folder_path(found, target_path, sizeof(target_path));
 	/* (its tags the share has not, taken out) */
-	for (index = port_tag_profiles.profiles[profile].tag_count - 1; index >= 0; index--)
+	for (index = found->tag_count - 1; index >= 0; index--)
 	{
-		const struct tag_profile_tag *tag = &port_tag_profiles.profiles[profile].tags[index];
+		const struct tag_profile_tag *tag = &found->tags[index];
 
 		if (profile_tag_of(&delta, tag->group, tag->name, tag->map) < 0)
 			port_tag_profiles_tag_remove(profile, index);
 	}
-	/* (the share's tags it has not got, or of another bundle, added) */
+	/* (when the delta contains a packed store subset, merge .tagref + tags.pack
+	directly without recompression) */
+	snprintf(delta_pack_path, sizeof(delta_pack_path), "%s/tags.pack", delta_path);
+	if (posix_stat(delta_pack_path, &pack_info) == 0 && delta.tag_count > 0)
+	{
+		const char **src_files = calloc((size_t)delta.tag_count, sizeof(*src_files));
+		const char **dst_ptr = calloc((size_t)delta.tag_count, sizeof(*dst_ptr));
+		char (*dst_names)[MAXIMUM_FILE_NAME_LENGTH] = calloc((size_t)delta.tag_count, sizeof(*dst_names));
+		long *tag_slot = calloc((size_t)delta.tag_count, sizeof(*tag_slot));
+		long unique_count = 0;
+
+		if (!src_files || !dst_ptr || !dst_names || !tag_slot)
+			applied = 0;
+		for (index = 0; applied && index < delta.tag_count; index++)
+		{
+			const struct tag_profile_tag *tag = &delta.tags[index];
+			char ref_path[MAXIMUM_PATH_LENGTH];
+			struct posix_file_information ref_info;
+			long u;
+
+			tag_slot[index] = -1;
+			if (tag->stock || !file_is_stored(tag->file))
+				continue;
+			snprintf(ref_path, sizeof(ref_path), "%s/%s", delta_path, tag->file);
+			if (posix_stat(ref_path, &ref_info) != 0)
+				continue;
+			for (u = 0; u < unique_count && strcmp(src_files[u], tag->file); u++)
+			{
+			}
+			if (u == unique_count)
+			{
+				long existing = port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map);
+
+				if (existing >= 0 && file_is_stored(found->tags[existing].file))
+				{
+					long k;
+					int taken = 0;
+
+					for (k = 0; k < unique_count; k++)
+					{
+						if (!strcmp(dst_names[k], found->tags[existing].file))
+						{
+							taken = 1;
+							break;
+						}
+					}
+					if (!taken)
+						text_copy(dst_names[u], sizeof(dst_names[u]), found->tags[existing].file);
+					else if (!tagref_name_pick(found, tag->group, tag->name, dst_names, unique_count,
+						dst_names[u], sizeof(dst_names[u])))
+						applied = 0;
+				}
+				else if (!tagref_name_pick(found, tag->group, tag->name, dst_names, unique_count,
+					dst_names[u], sizeof(dst_names[u])))
+				{
+					applied = 0;
+				}
+				if (applied)
+				{
+					src_files[unique_count] = tag->file;
+					dst_ptr[unique_count] = dst_names[unique_count];
+					unique_count++;
+				}
+			}
+			if (applied)
+				tag_slot[index] = u;
+		}
+		if (applied && unique_count > 0)
+		{
+			applied = port_tag_store_merge(delta_path, target_path, src_files, dst_ptr, unique_count);
+			merged_packed = applied;
+		}
+		for (index = 0; applied && index < delta.tag_count; index++)
+		{
+			const struct tag_profile_tag *tag = &delta.tags[index];
+			const char *dst_file;
+			char dst_tag_path[MAXIMUM_PATH_LENGTH];
+			unsigned long bundle_size;
+			unsigned long fsize;
+			long existing;
+
+			if (tag_slot[index] < 0)
+				continue;
+			dst_file = dst_names[tag_slot[index]];
+			snprintf(dst_tag_path, sizeof(dst_tag_path), "%s/%s", target_path, dst_file);
+			bundle_size = port_tag_store_bundle_size(dst_tag_path);
+			if (!bundle_size)
+				bundle_size = tag->size;
+			fsize = profile_file_size(found, dst_file);
+			existing = port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map);
+			if (existing >= 0)
+			{
+				struct port_tag_meta_tag *record = profile_meta_tag(profile, existing);
+
+				if (!found->tags[existing].stored && found->tags[existing].file[0] &&
+					strcmp(found->tags[existing].file, dst_file))
+				{
+					char old_path[MAXIMUM_PATH_LENGTH];
+
+					profile_path(found, found->tags[existing].file, old_path, sizeof(old_path));
+					remove(old_path);
+				}
+				text_copy(found->tags[existing].file, sizeof(found->tags[existing].file), dst_file);
+				found->tags[existing].stored = 1;
+				found->tags[existing].size = bundle_size;
+				found->tags[existing].file_size = fsize;
+				if (record)
+					record->data[0] = 0;
+				port_tag_profiles.scans++;
+			}
+			else if (found->tag_count < MAXIMUM_PROFILE_TAGS)
+			{
+				struct tag_profile_tag *grown = realloc(found->tags,
+					(size_t)(found->tag_count + 1) * sizeof(*grown));
+
+				if (!grown)
+				{
+					applied = 0;
+					break;
+				}
+				found->tags = grown;
+				{
+					struct tag_profile_tag *added = &found->tags[found->tag_count++];
+
+					memset(added, 0, sizeof(*added));
+					text_copy(added->map, sizeof(added->map), tag->map);
+					added->group = tag->group;
+					text_copy(added->name, sizeof(added->name), tag->name);
+					text_copy(added->file, sizeof(added->file), dst_file);
+					added->enabled = 1;
+					added->stored = 1;
+					added->size = bundle_size;
+					added->file_size = fsize;
+					port_tag_profiles.scans++;
+				}
+			}
+		}
+		free(src_files);
+		free(dst_ptr);
+		free(dst_names);
+		free(tag_slot);
+	}
+	/* (stock tags, legacy .tagbundle files, or hybrid items) */
 	for (index = 0; applied && index < delta.tag_count; index++)
 	{
 		const struct tag_profile_tag *tag = &delta.tags[index];
@@ -3353,7 +3729,6 @@ int port_tag_profiles_downloaded_apply(long profile, const char *delta_id)
 		fclose(stream);
 	}
 	/* (its settings and edits the share's, and its name) */
-	found = &port_tag_profiles.profiles[profile];
 	for (index = 0; applied && index < delta.tag_count; index++)
 	{
 		const struct tag_profile_tag *tag = &delta.tags[index];
@@ -3383,8 +3758,9 @@ int port_tag_profiles_downloaded_apply(long profile, const char *delta_id)
 		text_copy(found->name, sizeof(found->name), delta.name);
 		applied = profile_write(found);
 	}
+	if (applied && merged_packed)
+		profile_collect(found);
 	/* (and the multiplayer or campaign profile it plays, the share's) */
-	profile_folder_path(&port_tag_profiles.profiles[profile], target_path, sizeof(target_path));
 	for (file = 0; applied && file < sizeof(settings_files) / sizeof(settings_files[0]); file++)
 	{
 		char from[MAXIMUM_PATH_LENGTH];

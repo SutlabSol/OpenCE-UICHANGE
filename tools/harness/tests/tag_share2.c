@@ -29,40 +29,72 @@ static unsigned long system_milliseconds(void) { return now; }
 /* (the downloaded profile: two tags, the first's fingerprint the host's) */
 static long downloaded = 3;
 static int present;
+static int mock_local_unreliable = 0;
+static char const *mock_local_owner = "ABCD-EFGH";
+static int delta_calls = 0;
+static int raw_delta_calls = 0;
+static int packed_delta_calls = 0;
+static long last_delta_count = 0;
+static long last_delta_tags[256];
+static long mock_delta_built = 1;
+static unsigned long mock_delta_hash_size = 200;
+static int mock_hash_ok = 0;
+static unsigned char last_server_sent[8192];
+static word last_server_sent_size = 0;
+static int server_sends = 0;
+static int verify_seed_calls = 0;
+static int meta_save_calls = 0;
+static int archive_removed = 0;
+
 static long port_tag_profiles_scan(void) { return 4; }
 static long port_tag_profiles_downloaded_find(char const *id) { return !strcmp(id, "0123456789abcdef0123456789abcdef") ? downloaded : NONE; }
 static long port_tag_profiles_tag_find_from(long profile, unsigned long group, char const *name, char const *map)
 { (void)profile; (void)map; return group == 'weap' && !strcmp(name, "weapons\\a\\a") ? 0 : group == 'actv' && !strcmp(name, "characters\\b\\b") ? 1 : NONE; }
 static int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size)
 { (void)profile; snprintf(digits, size, "%s", tag == 0 ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); return 1; }
+static int port_tag_profiles_tag_fingerprint_seed(long profile, long tag, const char *digits)
+{ (void)profile; (void)tag; (void)digits; return 1; }
+static int port_tag_profiles_tag_verify_fingerprint(long profile, long tag, const char *digits)
+{ (void)profile; (void)tag; (void)digits; verify_seed_calls++; return 1; }
+static int port_tag_profiles_meta_save(long profile)
+{ (void)profile; meta_save_calls++; return 1; }
 static char const *port_tag_profiles_id(long p) { (void)p; return "0123456789abcdef0123456789abcdef"; }
-static char const *port_tag_profiles_owner(long p) { (void)p; return "ABCD-EFGH"; }
+static char const *port_tag_profiles_owner(long p) { (void)p; return mock_local_owner; }
 static long port_tag_profiles_revision(long p) { (void)p; return 4; }
-static int port_tag_profiles_unreliable(long p) { (void)p; return 0; }
+static int port_tag_profiles_unreliable(long p) { (void)p; return mock_local_unreliable; }
 static int port_tag_profiles_author_count(long p) { (void)p; return 1; }
 static char const *port_tag_profiles_author(long p, int a) { (void)p; (void)a; return "ABCD-EFGH"; }
 static char const *port_tag_profiles_name(long p) { (void)p; return "Brutes"; }
 static int port_tag_profiles_shared_present(char const *id) { (void)id; return present; }
 static int port_tag_profiles_shared_unpack(char const *a, char const *id) { (void)a; (void)id; return 1; }
 static int port_tag_profiles_shared_delete(char const *id) { (void)id; return 1; }
-static int port_tag_profiles_shared_remove(char const *n) { (void)n; return 1; }
+static int port_tag_profiles_shared_remove(char const *n) { (void)n; archive_removed++; return 1; }
 static void port_tag_profiles_shared_path(char const *n, char *p, unsigned long s) { snprintf(p, s, "/s/%s", n); }
 static long port_tag_profiles_share_manifest(char const *f, char const *id, char const *o, long r, int u, char const *const *a, int c, char *t, unsigned long s)
-{ (void)f; (void)id; (void)o; (void)r; (void)u; (void)a; (void)c; (void)t; (void)s; return -1; }
-static long port_tag_profiles_share_delta_build(char const *f, long const *t, long c, char const *a) { (void)f; (void)t; (void)c; (void)a; return -1; }
+{ (void)f; (void)id; (void)o; (void)r; (void)u; (void)a; (void)c; snprintf(t, s, "OCEM 1\nid 0123456789abcdef0123456789abcdef\nend\n"); return (long)strlen(t); }
+static long port_tag_profiles_share_manifest_from(long p, char const *f, char const *id, char const *o, long r, int u, char const *const *a, int c, char *t, unsigned long s)
+{ (void)p; return port_tag_profiles_share_manifest(f, id, o, r, u, a, c, t, s); }
+static long port_tag_profiles_share_delta_build(char const *f, long const *t, long c, char const *a)
+{ (void)f; (void)a; delta_calls++; raw_delta_calls++; last_delta_count = c; if (c > 0 && c <= 256) memcpy(last_delta_tags, t, (size_t)c * sizeof(long)); return mock_delta_built; }
+static long port_tag_profiles_share_delta_build_packed(char const *f, long const *t, long c, char const *a)
+{ (void)f; (void)a; delta_calls++; packed_delta_calls++; last_delta_count = c; if (c > 0 && c <= 256) memcpy(last_delta_tags, t, (size_t)c * sizeof(long)); return mock_delta_built; }
 static int port_tag_profiles_downloaded_apply(long p, char const *d) { (void)p; (void)d; return 1; }
 static int port_tag_profiles_downloaded_identity(long p, char const *id, char const *o, char const *const *a, int c, long r, int u, char const *s)
 { (void)p; (void)id; (void)o; (void)a; (void)c; (void)r; (void)u; (void)s; return 1; }
+static int tag_publish_downloaded(char const *id, char const *action) { (void)id; (void)action; return 1; }
 static unsigned char sent[8192];
 static word sent_size;
 static int sends;
-static boolean network_distributed_server_send_to_machine_reliably(long m, void *msg, word size) { (void)m; (void)msg; (void)size; return 1; }
+static boolean network_distributed_server_send_to_machine_reliably(long m, void *msg, word size) { (void)m; memcpy(last_server_sent, msg, size); last_server_sent_size = size; server_sends++; return 1; }
 static boolean network_distributed_client_send_reliably(void *msg, word size) { memcpy(sent, msg, size); sent_size = size; sends++; return 1; }
-static boolean tag_multiplayer_archive_hash(char const *p, byte *h, unsigned long *s, byte **ph, long *pc) { (void)p; (void)h; (void)s; *ph = NULL; *pc = 0; return 0; }
+static boolean tag_multiplayer_archive_hash(char const *p, byte *h, unsigned long *s, byte **ph, long *pc)
+{ (void)p; if (!mock_hash_ok) { *ph = NULL; *pc = 0; return 0; } memset(h, 0x33, TAG_MULTIPLAYER_HASH_BYTES); *s = mock_delta_hash_size; *ph = (byte *)malloc(32); memset(*ph, 0x44, 32); *pc = 1; return 1; }
+static void tag_multiplayer_archive_hash_free(byte *piece_hashes) { if (piece_hashes) free(piece_hashes); }
 static short map_share_file_hashed(char const *p, short k, unsigned long s, byte const *ph, long pc, byte const *h) { (void)p; (void)k; (void)s; (void)ph; (void)pc; (void)h; return 0; }
 static void tag_multiplayer_share_name(byte const *h, char *id) { (void)h; strcpy(id, "deltaid"); }
 static void tag_multiplayer_share_local_path(byte const *h, char *p, unsigned long s) { (void)h; snprintf(p, s, "/s/delta"); }
 static void game_free(void *pointer) { CHECK(pointer != NULL, "free(NULL)"); free(pointer); }
+#define TAG_SHARE2_SYNC 1
 #define free(pointer) game_free(pointer)
 #include "under_test.inc"
 #undef free
@@ -211,6 +243,163 @@ int main(int argc, char **argv)
             tag_share2_handle_message(NONE, (word *)&message, (word)(MANIFEST_HEAD_BYTES + 40), TRUE);
             CHECK(!client.complete, "a short part taken");
         }
+        return 0;
+    }
+    if (!strcmp(case_name, "dedup-dos"))
+    {
+        struct delta_request_message req;
+        word sz;
+
+        connection = _game_connection_network_server;
+        tag_share2_reset();
+        tag_share2_hosted(1, share_hash);
+        mock_hash_ok = 1;
+        mock_delta_built = 2;
+        delta_calls = packed_delta_calls = 0;
+        memset(&req, 0, sizeof(req));
+        req.header.header = 8;
+        req.header.type = _distributed_message_tag_delta_request;
+        req.header.count = 1;
+        memcpy(req.share_hash, share_hash, sizeof(share_hash));
+        req.pad = DELTA_REQUEST_FLAG_PACKED;
+        req.count = 7;
+        req.tags[0] = 2;
+        req.tags[1] = 2;
+        req.tags[2] = 2;
+        req.tags[3] = 2;
+        req.tags[4] = 1;
+        req.tags[5] = 2;
+        req.tags[6] = 1;
+        sz = (word)(DELTA_REQUEST_HEAD_BYTES + req.count * sizeof(word));
+        now = 2000;
+        tag_share2_handle_message(0, (word *)&req, sz, TRUE);
+        CHECK(delta_calls == 1 && packed_delta_calls == 1, "delta build ran once packed");
+        CHECK(last_delta_count == 2 && last_delta_tags[0] == 2 && last_delta_tags[1] == 1,
+            "duplicate tags deduplicated before build");
+        return 0;
+    }
+    if (!strcmp(case_name, "rate-limit"))
+    {
+        struct delta_request_message req;
+        word sz;
+
+        connection = _game_connection_network_server;
+        tag_share2_reset();
+        tag_share2_hosted(1, share_hash);
+        mock_hash_ok = 1;
+        delta_calls = 0;
+        memset(&req, 0, sizeof(req));
+        req.header.header = 8;
+        req.header.type = _distributed_message_tag_delta_request;
+        req.header.count = 1;
+        memcpy(req.share_hash, share_hash, sizeof(share_hash));
+        req.count = 1;
+        req.tags[0] = 0;
+        sz = (word)(DELTA_REQUEST_HEAD_BYTES + sizeof(word));
+        now = 1000;
+        tag_share2_handle_message(0, (word *)&req, sz, TRUE);
+        now = 2500;
+        tag_share2_handle_message(0, (word *)&req, sz, TRUE);
+        CHECK(delta_calls == 1, "cooldown suppressed rapid second request");
+        now = 6000;
+        tag_share2_handle_message(0, (word *)&req, sz, TRUE);
+        CHECK(delta_calls == 2, "request allowed after 5s cooldown");
+        return 0;
+    }
+    if (!strcmp(case_name, "owner-mismatch"))
+    {
+        char mismatch[2048];
+
+        snprintf(mismatch, sizeof(mismatch),
+            "OCEM 1\nid 0123456789abcdef0123456789abcdef\nowner EVIL-COPY\nrevision 99\nunreliable 0\nname Spoof\n"
+            "tag\tweap\tcccccccccccccccccccccccccccccccc\t100\tmap one\tweapons\\a\\a\nend\n");
+        mock_local_owner = "ABCD-EFGH";
+        mock_local_unreliable = 0;
+        manifest_send(mismatch, 4000);
+        CHECK(tag_share2_client_plan(share_hash, "x", hash, &size) == _tag_share2_full,
+            "owner mismatch forces full copy instead of overwriting");
+        return 0;
+    }
+    if (!strcmp(case_name, "unreliable-downgrade"))
+    {
+        char unrel[2048];
+
+        snprintf(unrel, sizeof(unrel),
+            "OCEM 1\nid 0123456789abcdef0123456789abcdef\nowner ABCD-EFGH\nrevision 99\nunreliable 1\nname Downgrade\n"
+            "tag\tweap\tcccccccccccccccccccccccccccccccc\t100\tmap one\tweapons\\a\\a\nend\n");
+        mock_local_owner = "ABCD-EFGH";
+        mock_local_unreliable = 0;
+        manifest_send(unrel, 4000);
+        CHECK(tag_share2_client_plan(share_hash, "x", hash, &size) == _tag_share2_full,
+            "unreliable manifest cannot overwrite reliable local profile");
+        return 0;
+    }
+    if (!strcmp(case_name, "packed-flag"))
+    {
+        struct delta_request_message req;
+
+        connection = _game_connection_network_client;
+        sends = 0;
+        manifest_send(good, 4000);
+        CHECK(tag_share2_client_plan(share_hash, "x", hash, &size) == _tag_share2_wait, "client asks");
+        CHECK(sends == 1, "one request sent");
+        memcpy(&req, sent, sent_size);
+        CHECK((req.pad & DELTA_REQUEST_FLAG_PACKED) != 0, "client sets packed flag");
+
+        /* Host honors pad == 0 (legacy raw) vs pad == 1 (packed) */
+        connection = _game_connection_network_server;
+        tag_share2_reset();
+        tag_share2_hosted(1, share_hash);
+        mock_hash_ok = 1;
+        raw_delta_calls = packed_delta_calls = 0;
+        req.pad = 0;
+        now = 1000;
+        tag_share2_handle_message(0, (word *)&req, sent_size, TRUE);
+        req.pad = DELTA_REQUEST_FLAG_PACKED;
+        now = 7000;
+        tag_share2_handle_message(0, (word *)&req, sent_size, TRUE);
+        CHECK(raw_delta_calls == 1 && packed_delta_calls == 1, "host routes packed vs legacy requests");
+        return 0;
+    }
+    if (!strcmp(case_name, "delta-too-large-fallback"))
+    {
+        struct delta_request_message req;
+        struct delta_offer_message offer;
+        word sz;
+
+        connection = _game_connection_network_server;
+        tag_share2_reset();
+        tag_share2_hosted(1, share_hash);
+        tag_share2_hosted_size(1000);
+        mock_hash_ok = 1;
+        mock_delta_built = 1;
+        archive_removed = 0;
+        memset(&req, 0, sizeof(req));
+        req.header.header = 8;
+        req.header.type = _distributed_message_tag_delta_request;
+        req.header.count = 1;
+        memcpy(req.share_hash, share_hash, sizeof(share_hash));
+        req.pad = DELTA_REQUEST_FLAG_PACKED;
+        req.count = 1;
+        req.tags[0] = 0;
+        sz = (word)(DELTA_REQUEST_HEAD_BYTES + sizeof(word));
+
+        /* 800 >= 80% of 1000 -> fallback */
+        mock_delta_hash_size = 800;
+        now = 1000;
+        tag_share2_handle_message(0, (word *)&req, sz, TRUE);
+        CHECK(last_server_sent_size == sizeof(offer), "offer sent");
+        memcpy(&offer, last_server_sent, sizeof(offer));
+        CHECK(offer.made == 0 && !host.deltas[0].made && archive_removed == 1,
+            "oversized delta (>=80%%) rejected and cleaned");
+
+        /* 799 < 80% of 1000 -> accepted */
+        mock_delta_hash_size = 799;
+        now = 7000;
+        tag_share2_handle_message(0, (word *)&req, sz, TRUE);
+        memcpy(&offer, last_server_sent, sizeof(offer));
+        CHECK(offer.made == 1 && offer.size == 799 && host.deltas[0].made,
+            "delta under 80%% threshold accepted");
         return 0;
     }
     CHECK(0, "no case %s", case_name);

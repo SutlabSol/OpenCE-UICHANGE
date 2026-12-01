@@ -53,4 +53,18 @@ int port_tag_store_copy(const char *from, const char *file, const char *to, unsi
 /* the bytes of the folder's pack and its index */
 unsigned long port_tag_store_pack_size(const char *folder);
 
+/* Copy only `files` (.tagref filenames) and the deduplicated live regions they
+reference from `from_folder` into `to_folder`, preserving already-compressed
+pack bytes without decompression or recompression. Returns 1 on success. */
+int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
+	const char *const *files, long file_count);
+
+/* Merge verified `src_files` (.tagref filenames in `delta_folder`) and any
+regions not already in `target_folder` into `target_folder`, writing each
+tag file to `dst_files[i]` (or `src_files[i]` when `dst_files` is NULL). Every
+imported region and deflated tag block is inflated and checked against its
+store key before `target_folder` is modified. Returns 1 on success. */
+int port_tag_store_merge(const char *delta_folder, const char *target_folder,
+	const char *const *src_files, const char *const *dst_files, long file_count);
+
 #endif

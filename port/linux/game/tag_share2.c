@@ -17,11 +17,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+#include <pthread.h>
+#endif
+
 /* port/linux/src/port_tag_profiles.c's (port_tag_profiles.h) */
 long port_tag_profiles_scan(void);
 long port_tag_profiles_tag_find_from(long profile, unsigned long group, char const *name, char const *map);
 int port_tag_profiles_tag_fingerprint(long profile, long tag, char *digits, unsigned long size);
 int port_tag_profiles_tag_fingerprint_seed(long profile, long tag, const char *digits);
+int port_tag_profiles_tag_verify_fingerprint(long profile, long tag, const char *digits);
 int port_tag_profiles_meta_save(long profile);
 char const *port_tag_profiles_id(long profile);
 char const *port_tag_profiles_owner(long profile);
@@ -37,7 +42,11 @@ int port_tag_profiles_shared_remove(char const *name);
 void port_tag_profiles_shared_path(char const *name, char *path, unsigned long size);
 long port_tag_profiles_share_manifest(char const *share_folder, char const *id, char const *owner, long revision,
 	int unreliable, char const *const *authors, int author_count, char *text, unsigned long text_size);
+long port_tag_profiles_share_manifest_from(long profile, char const *share_folder, char const *id, char const *owner,
+	long revision, int unreliable, char const *const *authors, int author_count, char *text, unsigned long text_size);
 long port_tag_profiles_share_delta_build(char const *share_folder, long const *tags, long count, char const *archive);
+long port_tag_profiles_share_delta_build_packed(char const *share_folder, long const *tags, long count,
+	char const *archive);
 long port_tag_profiles_downloaded_find(char const *id);
 int port_tag_profiles_downloaded_apply(long profile, char const *delta_id);
 int port_tag_profiles_downloaded_identity(long profile, char const *id, char const *owner, char const *const *authors,
@@ -67,6 +76,12 @@ enum
 	MANIFEST_MACHINES = HALO_PORT_MAXIMUM_NETWORK_MACHINES,
 	/* how long a client waits for the host's answer before it asks again */
 	DELTA_ASK_AGAIN_MILLISECONDS = 15000,
+	/* minimum interval between delta builds per client machine */
+	DELTA_REQUEST_COOLDOWN_MILLISECONDS = 5000,
+	/* discard deltas that are at least this percentage of the full share */
+	DELTA_MAX_PERCENT = 80,
+	/* client flag stored in delta_request_message.pad requesting a packed subset */
+	DELTA_REQUEST_FLAG_PACKED = 1
 };
 
 /* (map sharing's name of the shares' folder, as tag_multiplayer.c has it) */
@@ -132,16 +147,57 @@ static struct
 {
 	/* (the host) its share's hash and manifest (its length; 0: none) */
 	byte hosted_hash[TAG_MULTIPLAYER_HASH_BYTES];
+	unsigned long hosted_size;
+	unsigned long generation;
 	char text[MANIFEST_MAXIMUM_BYTES];
 	unsigned long length;
-	/* ... each client's delta (made: its hash and size) */
+	/* ... each client's delta (made: its hash and size) and rate-limit clock */
 	struct
 	{
 		boolean made;
 		byte hash[TAG_MULTIPLAYER_HASH_BYTES];
 		unsigned long size;
+		boolean requested;
+		unsigned long requested_at;
 	} deltas[MANIFEST_MACHINES];
 } host;
+
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+enum
+{
+	DELTA_SLOT_IDLE = 0,
+	DELTA_SLOT_QUEUED = 1,
+	DELTA_SLOT_RUNNING = 2,
+	DELTA_SLOT_DONE = 3
+};
+
+struct delta_worker_slot
+{
+	int state;
+	unsigned long generation;
+	byte share_hash[TAG_MULTIPLAYER_HASH_BYTES];
+	long tags[MANIFEST_MAXIMUM_TAGS];
+	long tag_count;
+	int packed;
+	char name[32];
+	char host_path[1024];
+	long built;
+	boolean hashed;
+	byte delta_hash[TAG_MULTIPLAYER_HASH_BYTES];
+	unsigned long delta_size;
+	byte *piece_hashes;
+	long piece_count;
+};
+
+static struct
+{
+	volatile int init_state;
+	pthread_mutex_t lock;
+	pthread_cond_t wake;
+	boolean thread_started;
+	struct delta_worker_slot slots[MANIFEST_MACHINES];
+} delta_worker;
+#endif
 
 static struct
 {
@@ -282,7 +338,7 @@ static void manifest_fingerprints_seed(
 		if (!strcmp(tag->fingerprint, "-"))
 			continue;
 		kept = port_tag_profiles_tag_find_from(profile, tag->group, tag->name, tag->map);
-		if (kept != NONE && port_tag_profiles_tag_fingerprint_seed(profile, kept, tag->fingerprint))
+		if (kept != NONE && port_tag_profiles_tag_verify_fingerprint(profile, kept, tag->fingerprint))
 			seeded++;
 	}
 	if (seeded)
@@ -296,7 +352,41 @@ static void manifest_fingerprints_seed(
 void tag_share2_reset(
 	void)
 {
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+	long i;
+
+	if (delta_worker.init_state == 2)
+	{
+		pthread_mutex_lock(&delta_worker.lock);
+		host.generation++;
+		for (i = 0; i < MANIFEST_MACHINES; i++)
+		{
+			if (delta_worker.slots[i].state == DELTA_SLOT_DONE)
+			{
+				tag_multiplayer_archive_hash_free(delta_worker.slots[i].piece_hashes);
+				delta_worker.slots[i].piece_hashes = NULL;
+				delta_worker.slots[i].state = DELTA_SLOT_IDLE;
+			}
+			else if (delta_worker.slots[i].state == DELTA_SLOT_QUEUED)
+			{
+				delta_worker.slots[i].state = DELTA_SLOT_IDLE;
+			}
+		}
+		pthread_mutex_unlock(&delta_worker.lock);
+	}
+	else
+#endif
+	{
+		host.generation++;
+	}
+	host.hosted_size = 0;
 	csmemset(host.deltas, 0, sizeof(host.deltas));
+}
+
+void tag_share2_hosted_size(
+	unsigned long size)
+{
+	host.hosted_size = size;
 }
 
 void tag_share2_hosted(
@@ -308,17 +398,47 @@ void tag_share2_hosted(
 	long length;
 
 	host.length = 0;
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+	if (delta_worker.init_state == 2)
+	{
+		long i;
+
+		pthread_mutex_lock(&delta_worker.lock);
+		host.generation++;
+		for (i = 0; i < MANIFEST_MACHINES; i++)
+		{
+			if (delta_worker.slots[i].state == DELTA_SLOT_DONE)
+			{
+				tag_multiplayer_archive_hash_free(delta_worker.slots[i].piece_hashes);
+				delta_worker.slots[i].piece_hashes = NULL;
+				delta_worker.slots[i].state = DELTA_SLOT_IDLE;
+			}
+			else if (delta_worker.slots[i].state == DELTA_SLOT_QUEUED)
+			{
+				delta_worker.slots[i].state = DELTA_SLOT_IDLE;
+			}
+		}
+		pthread_mutex_unlock(&delta_worker.lock);
+	}
+	else
+#endif
+	{
+		host.generation++;
+	}
 	csmemset(host.deltas, 0, sizeof(host.deltas));
 	if (profile == NONE || !share_hash || !port_tag_profiles_id(profile)[0])
+	{
+		host.hosted_size = 0;
 		return;
+	}
 	while (author_count < MANIFEST_MAXIMUM_AUTHORS && author_count < port_tag_profiles_author_count(profile))
 	{
 		authors[author_count] = port_tag_profiles_author(profile, author_count);
 		author_count++;
 	}
-	length = port_tag_profiles_share_manifest("host", port_tag_profiles_id(profile), port_tag_profiles_owner(profile),
-		port_tag_profiles_revision(profile), port_tag_profiles_unreliable(profile), authors, author_count, host.text,
-		sizeof(host.text));
+	length = port_tag_profiles_share_manifest_from(profile, "host", port_tag_profiles_id(profile),
+		port_tag_profiles_owner(profile), port_tag_profiles_revision(profile), port_tag_profiles_unreliable(profile),
+		authors, author_count, host.text, sizeof(host.text));
 	if (length <= 0)
 	{
 		error(_error_silent, "tag share: no manifest of %s: its clients download it whole",
@@ -390,51 +510,288 @@ boolean tag_share2_handles_message(
 		header.type == _distributed_message_tag_delta_offer;
 }
 
+static boolean delta_exceeds_threshold(
+	unsigned long delta_size,
+	unsigned long full_size)
+{
+	unsigned long limit;
+
+	if (!full_size)
+		return FALSE;
+	limit = (full_size / 100UL) * DELTA_MAX_PERCENT + ((full_size % 100UL) * DELTA_MAX_PERCENT) / 100UL;
+	return delta_size >= limit;
+}
+
+static long collect_unique_tags(
+	struct delta_request_message const *request,
+	long *tags)
+{
+	long unique = 0;
+	short index;
+
+	for (index = 0; index < request->count; index++)
+	{
+		long tag = request->tags[index];
+		long prev;
+
+		if (tag < 0 || tag >= MANIFEST_MAXIMUM_TAGS)
+			continue;
+		for (prev = 0; prev < unique && tags[prev] != tag; prev++)
+		{
+		}
+		if (prev == unique)
+			tags[unique++] = tag;
+	}
+	return unique;
+}
+
+static void host_delta_finish(
+	long machine_index,
+	byte const *share_hash,
+	char const *name,
+	long requested_count,
+	long built,
+	boolean hashed,
+	byte const *delta_hash,
+	unsigned long delta_size,
+	byte *piece_hashes,
+	long piece_count)
+{
+	struct delta_offer_message offer;
+	char xbox_path[MAP_SHARE_PATH_SIZE];
+	boolean too_large;
+
+	csmemset(&offer, 0, sizeof(offer));
+	csmemcpy(offer.share_hash, share_hash, sizeof(offer.share_hash));
+	too_large = built >= 0 && hashed && delta_exceeds_threshold(delta_size, host.hosted_size);
+	if (too_large)
+		port_tag_profiles_shared_remove(name);
+	if (built >= 0 && hashed && !too_large && !csmemcmp(share_hash, host.hosted_hash, sizeof(host.hosted_hash)))
+	{
+		snprintf(xbox_path, sizeof(xbox_path), "%s%s", SHARE2_DIRECTORY, name);
+		map_share_file_hashed(xbox_path, _map_share_file_tags, delta_size, piece_hashes, piece_count, delta_hash);
+		host.deltas[machine_index].made = TRUE;
+		csmemcpy(host.deltas[machine_index].hash, delta_hash, sizeof(host.deltas[machine_index].hash));
+		host.deltas[machine_index].size = delta_size;
+		csmemcpy(offer.delta_hash, delta_hash, sizeof(offer.delta_hash));
+		offer.size = delta_size;
+		offer.made = 1;
+		error(_error_silent, "tag share: machine %ld asked for %ld tags: %ld bundles, %lu bytes", machine_index,
+			requested_count, built, offer.size);
+	}
+	else
+	{
+		host.deltas[machine_index].made = FALSE;
+		if (too_large)
+			error(_error_silent,
+				"tag share: delta for machine %ld (%lu bytes) is >= %d%% of full share (%lu bytes): downloading whole",
+				machine_index, delta_size, DELTA_MAX_PERCENT, host.hosted_size);
+		else
+			error(_error_silent, "tag share: no delta for machine %ld: it downloads the share whole", machine_index);
+	}
+	/* (tag_multiplayer.c's allocator's, so freed there) */
+	tag_multiplayer_archive_hash_free(piece_hashes);
+	share2_header(&offer.header, _distributed_message_tag_delta_offer, (word)sizeof(offer));
+	network_distributed_server_send_to_machine_reliably(machine_index, &offer, (word)sizeof(offer));
+}
+
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+static void *delta_worker_thread(
+	void *unused)
+{
+	(void)unused;
+	for (;;)
+	{
+		struct delta_worker_slot work;
+		long found = -1;
+		long i;
+
+		pthread_mutex_lock(&delta_worker.lock);
+		for (;;)
+		{
+			for (i = 0; i < MANIFEST_MACHINES; i++)
+			{
+				if (delta_worker.slots[i].state == DELTA_SLOT_QUEUED)
+				{
+					found = i;
+					break;
+				}
+			}
+			if (found >= 0)
+				break;
+			pthread_cond_wait(&delta_worker.wake, &delta_worker.lock);
+		}
+		work = delta_worker.slots[found];
+		delta_worker.slots[found].state = DELTA_SLOT_RUNNING;
+		pthread_mutex_unlock(&delta_worker.lock);
+
+		work.built = work.packed ?
+			port_tag_profiles_share_delta_build_packed("host", work.tags, work.tag_count, work.host_path) :
+			port_tag_profiles_share_delta_build("host", work.tags, work.tag_count, work.host_path);
+		work.hashed = work.built >= 0 && tag_multiplayer_archive_hash(work.host_path, work.delta_hash,
+			&work.delta_size, &work.piece_hashes, &work.piece_count);
+
+		pthread_mutex_lock(&delta_worker.lock);
+		delta_worker.slots[found].built = work.built;
+		delta_worker.slots[found].hashed = work.hashed;
+		csmemcpy(delta_worker.slots[found].delta_hash, work.delta_hash, sizeof(work.delta_hash));
+		delta_worker.slots[found].delta_size = work.delta_size;
+		delta_worker.slots[found].piece_hashes = work.piece_hashes;
+		delta_worker.slots[found].piece_count = work.piece_count;
+		delta_worker.slots[found].state = DELTA_SLOT_DONE;
+		pthread_mutex_unlock(&delta_worker.lock);
+	}
+	return NULL;
+}
+
+static boolean ensure_delta_worker(
+	void)
+{
+	if (delta_worker.init_state != 2)
+	{
+		if (__sync_bool_compare_and_swap(&delta_worker.init_state, 0, 1))
+		{
+			pthread_t thread;
+
+			pthread_mutex_init(&delta_worker.lock, NULL);
+			pthread_cond_init(&delta_worker.wake, NULL);
+			delta_worker.thread_started = pthread_create(&thread, NULL, delta_worker_thread, NULL) == 0;
+			delta_worker.init_state = 2;
+		}
+		else
+		{
+			while (delta_worker.init_state != 2)
+			{
+			}
+		}
+	}
+	return delta_worker.thread_started;
+}
+#endif
+
+void tag_share2_update(
+	void)
+{
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+	long i;
+
+	if (delta_worker.init_state != 2)
+		return;
+	for (i = 0; i < MANIFEST_MACHINES; i++)
+	{
+		struct delta_worker_slot done;
+		boolean have_done = FALSE;
+		unsigned long current_gen;
+
+		pthread_mutex_lock(&delta_worker.lock);
+		current_gen = host.generation;
+		if (delta_worker.slots[i].state == DELTA_SLOT_DONE)
+		{
+			done = delta_worker.slots[i];
+			delta_worker.slots[i].piece_hashes = NULL;
+			delta_worker.slots[i].state = DELTA_SLOT_IDLE;
+			have_done = TRUE;
+		}
+		pthread_mutex_unlock(&delta_worker.lock);
+
+		if (!have_done)
+			continue;
+		if (done.generation != current_gen ||
+			csmemcmp(done.share_hash, host.hosted_hash, sizeof(host.hosted_hash)))
+		{
+			if (done.built >= 0)
+				port_tag_profiles_shared_remove(done.name);
+			tag_multiplayer_archive_hash_free(done.piece_hashes);
+			continue;
+		}
+		host_delta_finish(i, done.share_hash, done.name, done.tag_count, done.built, done.hashed,
+			done.delta_hash, done.delta_size, done.piece_hashes, done.piece_count);
+	}
+#endif
+}
+
 /* (the host) a client's ask for the tags it has not got: archived for it */
 static void host_delta_requested(
 	long machine_index,
 	struct delta_request_message const *request)
 {
-	struct delta_offer_message offer;
 	char name[32];
 	char host_path[1024];
-	char xbox_path[MAP_SHARE_PATH_SIZE];
 	long tags[MANIFEST_MAXIMUM_TAGS];
-	byte *piece_hashes = NULL;
-	long piece_count = 0;
-	long built;
-	short index;
+	long unique_count;
+	unsigned long now;
+	int packed;
 
-	csmemset(&offer, 0, sizeof(offer));
-	csmemcpy(offer.share_hash, request->share_hash, sizeof(offer.share_hash));
-	host.deltas[machine_index].made = FALSE;
-	if (host.length && !csmemcmp(request->share_hash, host.hosted_hash, sizeof(host.hosted_hash)))
+	now = system_milliseconds();
+	if (host.deltas[machine_index].requested &&
+		now - host.deltas[machine_index].requested_at < DELTA_REQUEST_COOLDOWN_MILLISECONDS)
 	{
-		for (index = 0; index < request->count; index++)
-			tags[index] = request->tags[index];
-		delta_name(machine_index, name, sizeof(name));
-		port_tag_profiles_shared_path(name, host_path, sizeof(host_path));
-		built = port_tag_profiles_share_delta_build("host", tags, request->count, host_path);
-		if (built >= 0 && tag_multiplayer_archive_hash(host_path, host.deltas[machine_index].hash,
-			&host.deltas[machine_index].size, &piece_hashes, &piece_count))
-		{
-			snprintf(xbox_path, sizeof(xbox_path), "%s%s", SHARE2_DIRECTORY, name);
-			map_share_file_hashed(xbox_path, _map_share_file_tags, host.deltas[machine_index].size, piece_hashes,
-				piece_count, host.deltas[machine_index].hash);
-			host.deltas[machine_index].made = TRUE;
-			csmemcpy(offer.delta_hash, host.deltas[machine_index].hash, sizeof(offer.delta_hash));
-			offer.size = host.deltas[machine_index].size;
-			offer.made = 1;
-			error(_error_silent, "tag share: machine %ld asked for %d tags: %ld bundles, %lu bytes", machine_index,
-				request->count, built, offer.size);
-		}
-		/* (tag_multiplayer.c's allocator's, so freed there) */
-		tag_multiplayer_archive_hash_free(piece_hashes);
+		error(_error_silent, "tag share: ignoring rapid delta request from machine %ld", machine_index);
+		return;
 	}
-	if (!offer.made)
-		error(_error_silent, "tag share: no delta for machine %ld: it downloads the share whole", machine_index);
-	share2_header(&offer.header, _distributed_message_tag_delta_offer, (word)sizeof(offer));
-	network_distributed_server_send_to_machine_reliably(machine_index, &offer, (word)sizeof(offer));
+	host.deltas[machine_index].requested = TRUE;
+	host.deltas[machine_index].requested_at = now;
+	host.deltas[machine_index].made = FALSE;
+
+	unique_count = collect_unique_tags(request, tags);
+	packed = (request->pad & DELTA_REQUEST_FLAG_PACKED) != 0;
+	delta_name(machine_index, name, sizeof(name));
+	port_tag_profiles_shared_path(name, host_path, sizeof(host_path));
+
+	if (!host.length || csmemcmp(request->share_hash, host.hosted_hash, sizeof(host.hosted_hash)))
+	{
+		host_delta_finish(machine_index, request->share_hash, name, unique_count, -1, FALSE, NULL, 0, NULL, 0);
+		return;
+	}
+
+#if !defined(HALO_WEB) && !defined(TAG_SHARE2_SYNC)
+	if (ensure_delta_worker())
+	{
+		pthread_mutex_lock(&delta_worker.lock);
+		if (delta_worker.slots[machine_index].state == DELTA_SLOT_IDLE ||
+			delta_worker.slots[machine_index].state == DELTA_SLOT_DONE)
+		{
+			if (delta_worker.slots[machine_index].state == DELTA_SLOT_DONE)
+			{
+				tag_multiplayer_archive_hash_free(delta_worker.slots[machine_index].piece_hashes);
+				delta_worker.slots[machine_index].piece_hashes = NULL;
+			}
+			delta_worker.slots[machine_index].generation = host.generation;
+			csmemcpy(delta_worker.slots[machine_index].share_hash, request->share_hash,
+				sizeof(delta_worker.slots[machine_index].share_hash));
+			if (unique_count > 0)
+				csmemcpy(delta_worker.slots[machine_index].tags, tags, (size_t)unique_count * sizeof(long));
+			delta_worker.slots[machine_index].tag_count = unique_count;
+			delta_worker.slots[machine_index].packed = packed;
+			csmemcpy(delta_worker.slots[machine_index].name, name, sizeof(name));
+			snprintf(delta_worker.slots[machine_index].host_path,
+				sizeof(delta_worker.slots[machine_index].host_path), "%s", host_path);
+			delta_worker.slots[machine_index].built = -1;
+			delta_worker.slots[machine_index].hashed = FALSE;
+			delta_worker.slots[machine_index].state = DELTA_SLOT_QUEUED;
+			pthread_cond_signal(&delta_worker.wake);
+		}
+		pthread_mutex_unlock(&delta_worker.lock);
+		return;
+	}
+#endif
+	{
+		byte *piece_hashes = NULL;
+		long piece_count = 0;
+		byte delta_hash[TAG_MULTIPLAYER_HASH_BYTES];
+		unsigned long delta_size = 0;
+		long built;
+		boolean hashed;
+
+		csmemset(delta_hash, 0, sizeof(delta_hash));
+		built = packed ?
+			port_tag_profiles_share_delta_build_packed("host", tags, unique_count, host_path) :
+			port_tag_profiles_share_delta_build("host", tags, unique_count, host_path);
+		hashed = built >= 0 &&
+			tag_multiplayer_archive_hash(host_path, delta_hash, &delta_size, &piece_hashes, &piece_count);
+		host_delta_finish(machine_index, request->share_hash, name, unique_count, built, hashed, delta_hash,
+			delta_size, piece_hashes, piece_count);
+	}
 }
 
 void tag_share2_handle_message(
@@ -542,6 +899,10 @@ short tag_share2_client_plan(
 	downloaded = port_tag_profiles_downloaded_find(manifest->id);
 	if (downloaded == NONE)
 		return _tag_share2_full;
+	if (strcmp(port_tag_profiles_owner(downloaded), manifest->owner) != 0)
+		return _tag_share2_full;
+	if (!port_tag_profiles_unreliable(downloaded) && manifest->unreliable)
+		return _tag_share2_full;
 	if (client.answered)
 	{
 		if (!client.answer_made)
@@ -559,6 +920,7 @@ short tag_share2_client_plan(
 
 		csmemset(&request, 0, sizeof(request));
 		csmemcpy(request.share_hash, share_hash, sizeof(request.share_hash));
+		request.pad = DELTA_REQUEST_FLAG_PACKED;
 		for (index = 0; index < manifest->tag_count; index++)
 		{
 			struct manifest_tag const *tag = &manifest->tags[index];

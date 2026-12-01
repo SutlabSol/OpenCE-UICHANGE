@@ -220,6 +220,7 @@ of it (32 hex digits), its bundle being the host's: not hashed again when
 first wanted. Kept in memory until port_tag_profiles_meta_save writes the
 profile's meta. 0 if it is not such a tag, or the digits are not one */
 int port_tag_profiles_tag_fingerprint_seed(long profile, long tag, const char *digits);
+int port_tag_profiles_tag_verify_fingerprint(long profile, long tag, const char *digits);
 int port_tag_profiles_meta_save(long profile);
 /* where a tag came from: `source` "custom" (a Custom Edition map), "stock"
 (the campaign's), "mcc" (an MCC map) or "unknown"; the map's file name, its
@@ -263,7 +264,12 @@ folder a share is played from: its own, or the downloaded profile that is
 it. _shared_prune lets go of the shares' folders a downloaded profile is. */
 long port_tag_profiles_share_manifest(const char *share_folder, const char *id, const char *owner, long revision,
 	int unreliable, const char *const *authors, int author_count, char *text, unsigned long text_size);
+long port_tag_profiles_share_manifest_from(long profile, const char *share_folder, const char *id, const char *owner,
+	long revision, int unreliable, const char *const *authors, int author_count, char *text,
+	unsigned long text_size);
 long port_tag_profiles_share_delta_build(const char *share_folder, const long *tags, long count, const char *archive);
+long port_tag_profiles_share_delta_build_packed(const char *share_folder, const long *tags, long count,
+	const char *archive);
 long port_tag_profiles_downloaded_find(const char *id);
 long port_tag_profiles_shared_downloaded(const char *id);
 int port_tag_profiles_downloaded_apply(long profile, const char *delta_id);

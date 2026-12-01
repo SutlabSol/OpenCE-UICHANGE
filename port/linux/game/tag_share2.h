@@ -44,6 +44,10 @@ void tag_share2_reset(void);
 
 /* (the host) its share made, of this profile, with that hash (none: NONE) */
 void tag_share2_hosted(long profile, byte const *share_hash);
+/* (the host) its share's full archive byte size (for delta size threshold) */
+void tag_share2_hosted_size(unsigned long size);
+/* (the host) flushes completed background delta builds and sends offers */
+void tag_share2_update(void);
 /* (the host) the manifest to a client, before the share is told it */
 void tag_share2_manifest_send(long machine_index);
 /* (the host) the file map sharing sends a client for the share: its delta,

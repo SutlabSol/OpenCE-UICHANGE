@@ -77,11 +77,11 @@ int compress2(Bytef *destination, uLongf *destination_length, const Bytef *sourc
 percent */
 #define COMPRESSION_LEVEL 6
 
-/* a pack, a tag file and a region at most (a bundle is at most 2 GB:
-port_tag_profiles.c) */
+/* a pack, a tag file, a region, and uncompressed tag metadata at most */
 #define PACK_LIMIT 0x7F000000UL
-#define TAG_FILE_LIMIT 0x10000000UL
-#define REGION_LIMIT 0x7F000000UL
+#define TAG_FILE_LIMIT (32UL * 1024UL * 1024UL)
+#define REGION_LIMIT (64UL * 1024UL * 1024UL)
+#define TAGS_UNCOMPRESSED_LIMIT (64UL * 1024UL * 1024UL)
 
 #define MAXIMUM_STORE_HANDLES 320
 #define MAXIMUM_STORE_FOLDERS 4
@@ -358,6 +358,7 @@ static int pack_scan(FILE *pack, unsigned long pack_size, struct store_entry **e
 		if (entry.key.size > REGION_LIMIT || entry.flags & ~(unsigned long)STORED_DEFLATED ||
 			read_u32(record + 24) || read_u32(record + 28) ||
 			(!(entry.flags & STORED_DEFLATED) && entry.stored_size != entry.key.size) ||
+			((entry.flags & STORED_DEFLATED) && (!entry.stored_size || entry.stored_size >= entry.key.size)) ||
 			entry.stored_size > pack_size - entry.offset)
 			break;
 		if (*count == capacity)
@@ -434,7 +435,9 @@ static int folder_entries(const char *folder, FILE *pack, struct store_entry **e
 		found->stored_size = read_u32(bytes + 20);
 		found->flags = read_u32(bytes + 24);
 		fits = found->key.size <= REGION_LIMIT && !(found->flags & ~(unsigned long)STORED_DEFLATED) &&
-			(found->flags & STORED_DEFLATED || found->stored_size == found->key.size) &&
+			(found->flags & STORED_DEFLATED ?
+				(found->stored_size > 0 && found->stored_size < found->key.size) :
+				found->stored_size == found->key.size) &&
 			found->offset >= PACK_HEADER_BYTES + PACK_RECORD_BYTES && found->offset <= pack_size &&
 			found->stored_size <= pack_size - found->offset &&
 			(!entry || key_compare(&(*entries)[entry - 1].key, &found->key) < 0);
@@ -508,14 +511,33 @@ static unsigned long store_bytes(const unsigned char *bytes, unsigned long size,
 	return (unsigned long)length;
 }
 
-/* inflates `stored_size` bytes into `size` at destination; 0 unless they
-are exactly that many */
+/* inflates `stored_size` bytes into `size` at destination using strict streaming
+inflate; 0 unless the stream completes at exact input/output byte counts */
 static int inflate_bytes(const unsigned char *stored, unsigned long stored_size, unsigned char *destination,
 	unsigned long size)
 {
-	uLongf length = (uLongf)size;
+	z_stream strm;
+	int rc;
 
-	return uncompress(destination, &length, stored, (uLong)stored_size) == Z_OK && (unsigned long)length == size;
+	if (!size)
+		return stored_size == 0;
+	if (!stored || !destination || !stored_size)
+		return 0;
+	memset(&strm, 0, sizeof(strm));
+	if (inflateInit(&strm) != Z_OK)
+		return 0;
+	strm.next_in = (Bytef *)stored;
+	strm.avail_in = (uInt)stored_size;
+	strm.next_out = (Bytef *)destination;
+	strm.avail_out = (uInt)size;
+	if ((unsigned long)strm.avail_in != stored_size || (unsigned long)strm.avail_out != size)
+	{
+		inflateEnd(&strm);
+		return 0;
+	}
+	rc = inflate(&strm, Z_FINISH);
+	inflateEnd(&strm);
+	return rc == Z_STREAM_END && strm.avail_in == 0 && strm.total_out == size;
 }
 
 /* a folder's pack and index, read for its bundles to be (the one of that
@@ -613,6 +635,16 @@ static const unsigned char *region_bytes(long folder, long entry)
 	}
 	else if (fread(port_tag_store.region, 1, wanted->key.size, found->pack) != wanted->key.size)
 		return NULL;
+	{
+		struct store_key actual;
+
+		key_make(port_tag_store.region, wanted->key.size, &actual);
+		if (key_compare(&actual, &wanted->key) != 0)
+		{
+			platform_log("tag injector: region in %s does not match its key", found->path);
+			return NULL;
+		}
+	}
 	port_tag_store.region_folder = folder;
 	port_tag_store.region_entry = entry;
 	return port_tag_store.region;
@@ -656,8 +688,11 @@ static int tag_file_parse(const unsigned char *bytes, unsigned long size, unsign
 	*tags_stored_size = read_u32(bytes + 16);
 	*tags_flags = read_u32(bytes + 20);
 	region_count = read_u32(bytes + 24);
-	if (*bundle_size > 0x7FFFFFFFUL || *tags_size > *bundle_size || *tags_flags & ~(unsigned long)STORED_DEFLATED ||
-		(!(*tags_flags & STORED_DEFLATED) && *tags_stored_size != *tags_size) ||
+	if (*bundle_size > 0x7FFFFFFFUL || *tags_size > *bundle_size || *tags_size > TAGS_UNCOMPRESSED_LIMIT ||
+		*tags_flags & ~(unsigned long)STORED_DEFLATED ||
+		(*tags_flags & STORED_DEFLATED ?
+			(!*tags_stored_size || *tags_stored_size >= *tags_size) :
+			*tags_stored_size != *tags_size) ||
 		region_count > (size - TAG_FILE_HEADER_BYTES) / TAG_FILE_REGION_BYTES ||
 		size != TAG_FILE_HEADER_BYTES + region_count * TAG_FILE_REGION_BYTES + *tags_stored_size)
 		return 0;
@@ -1254,4 +1289,441 @@ unsigned long port_tag_store_pack_size(const char *folder)
 	size = file_size(path);
 	folder_file(folder, INDEX_NAME, path, sizeof(path));
 	return size + file_size(path);
+}
+
+static int copy_stream_bytes(FILE *source, FILE *destination, unsigned long count, unsigned char *chunk)
+{
+	unsigned long done = 0;
+
+	while (done < count)
+	{
+		unsigned long step = count - done < COPY_CHUNK ? count - done : COPY_CHUNK;
+
+		if (fread(chunk, 1, step, source) != step || fwrite(chunk, 1, step, destination) != step)
+			return 0;
+		done += step;
+	}
+	return 1;
+}
+
+static int pack_create_empty(const char *path, unsigned long generation, FILE **out_pack)
+{
+	unsigned char header[PACK_HEADER_BYTES];
+	FILE *pack;
+
+	memset(header, 0, sizeof(header));
+	write_u32(header, PACK_SIGNATURE);
+	write_u32(header + 4, STORE_VERSION);
+	write_u32(header + 8, generation);
+	pack = fopen(path, "wb");
+	if (!pack)
+		return 0;
+	if (fwrite(header, 1, sizeof(header), pack) != sizeof(header))
+	{
+		fclose(pack);
+		remove(path);
+		return 0;
+	}
+	fclose(pack);
+	pack = fopen(path, "r+b");
+	if (!pack)
+		return 0;
+	*out_pack = pack;
+	return 1;
+}
+
+static void free_tag_buffers(unsigned char **tag_bytes, unsigned long *tag_sizes, long count)
+{
+	long i;
+
+	if (tag_bytes)
+	{
+		for (i = 0; i < count; i++)
+			free(tag_bytes[i]);
+		free(tag_bytes);
+	}
+	free(tag_sizes);
+}
+
+static int scan_tagref_files(const char *folder, const char *const *files, long file_count,
+	const struct store_entry *entries, long entry_count, unsigned char *needed, int verify_tags,
+	unsigned char ***out_bytes, unsigned long **out_sizes)
+{
+	unsigned char **bytes_list;
+	unsigned long *sizes_list;
+	unsigned char *verify_buf = NULL;
+	unsigned long verify_cap = 0;
+	long i;
+	int ok = 1;
+
+	*out_bytes = NULL;
+	*out_sizes = NULL;
+	if (file_count < 0)
+		return 0;
+	bytes_list = malloc((size_t)(file_count ? file_count : 1) * sizeof(*bytes_list));
+	sizes_list = malloc((size_t)(file_count ? file_count : 1) * sizeof(*sizes_list));
+	if (!bytes_list || !sizes_list)
+	{
+		free(bytes_list);
+		free(sizes_list);
+		return 0;
+	}
+	memset(bytes_list, 0, (size_t)(file_count ? file_count : 1) * sizeof(*bytes_list));
+	memset(sizes_list, 0, (size_t)(file_count ? file_count : 1) * sizeof(*sizes_list));
+	for (i = 0; i < file_count; i++)
+	{
+		char file_path[MAXIMUM_PATH_LENGTH];
+		unsigned long file_bytes_size;
+		unsigned long bundle_size, tags_size, tags_stored_size, tags_flags;
+		struct store_place *places = NULL;
+		struct store_key *keys = NULL;
+		long region_count = 0;
+		long k;
+		size_t name_len;
+
+		if (!files[i] || strchr(files[i], '/') || strchr(files[i], '\\') || strstr(files[i], ".."))
+		{
+			ok = 0;
+			break;
+		}
+		name_len = strlen(files[i]);
+		if (name_len < strlen(PORT_TAG_STORE_EXTENSION) ||
+			strcmp(files[i] + name_len - strlen(PORT_TAG_STORE_EXTENSION), PORT_TAG_STORE_EXTENSION))
+		{
+			ok = 0;
+			break;
+		}
+		folder_file(folder, files[i], file_path, sizeof(file_path));
+		bytes_list[i] = file_read(file_path, TAG_FILE_LIMIT, &file_bytes_size);
+		if (!bytes_list[i] || !tag_file_parse(bytes_list[i], file_bytes_size, &bundle_size, &tags_size,
+			&tags_stored_size, &tags_flags, &places, &keys, &region_count))
+		{
+			free(places);
+			free(keys);
+			ok = 0;
+			break;
+		}
+		sizes_list[i] = file_bytes_size;
+		if (verify_tags && (tags_flags & STORED_DEFLATED))
+		{
+			const unsigned char *stored_tags = bytes_list[i] + TAG_FILE_HEADER_BYTES +
+				(unsigned long)region_count * TAG_FILE_REGION_BYTES;
+			if (!buffer_room(&verify_buf, &verify_cap, tags_size) ||
+				!inflate_bytes(stored_tags, tags_stored_size, verify_buf, tags_size))
+			{
+				free(places);
+				free(keys);
+				ok = 0;
+				break;
+			}
+		}
+		for (k = 0; k < region_count; k++)
+		{
+			long found = entries ? entry_find(entries, entry_count, &keys[k]) : -1;
+
+			if (found < 0)
+			{
+				ok = 0;
+				break;
+			}
+			needed[found] = 1;
+		}
+		free(places);
+		free(keys);
+		if (!ok)
+			break;
+	}
+	free(verify_buf);
+	if (!ok)
+	{
+		free_tag_buffers(bytes_list, sizes_list, file_count);
+		return 0;
+	}
+	*out_bytes = bytes_list;
+	*out_sizes = sizes_list;
+	return 1;
+}
+
+int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
+	const char *const *files, long file_count)
+{
+	char src_pack_path[MAXIMUM_PATH_LENGTH];
+	char dst_pack_path[MAXIMUM_PATH_LENGTH];
+	FILE *src_pack = NULL;
+	FILE *dst_pack = NULL;
+	struct store_entry *src_entries = NULL;
+	struct store_entry *live = NULL;
+	long src_count = 0;
+	long live_count = 0;
+	unsigned long src_gen = 0;
+	unsigned long src_end = PACK_HEADER_BYTES;
+	unsigned long offset = PACK_HEADER_BYTES;
+	unsigned char *needed = NULL;
+	unsigned char **tag_bytes = NULL;
+	unsigned long *tag_sizes = NULL;
+	unsigned char *chunk = NULL;
+	long i;
+	int ok = 0;
+
+	if (!from_folder || !to_folder || file_count < 0 || (file_count > 0 && !files))
+		return 0;
+	folder_file(from_folder, PACK_NAME, src_pack_path, sizeof(src_pack_path));
+	src_pack = fopen(src_pack_path, "rb");
+	if (src_pack && !folder_entries(from_folder, src_pack, &src_entries, &src_count, &src_gen, &src_end))
+		goto done;
+	needed = malloc((size_t)(src_count ? src_count : 1));
+	if (!needed)
+		goto done;
+	memset(needed, 0, (size_t)(src_count ? src_count : 1));
+	if (!scan_tagref_files(from_folder, files, file_count, src_entries, src_count, needed, 0, &tag_bytes, &tag_sizes))
+		goto done;
+
+	live = malloc((size_t)(src_count ? src_count : 1) * sizeof(*live));
+	chunk = malloc(COPY_CHUNK);
+	if (!live || !chunk)
+		goto done;
+	for (i = 0; i < src_count; i++)
+	{
+		if (needed[i])
+			live[live_count++] = src_entries[i];
+	}
+	if (live_count > 1)
+		qsort(live, (size_t)live_count, sizeof(*live), entry_offset_less);
+
+	folder_file(to_folder, PACK_NAME, dst_pack_path, sizeof(dst_pack_path));
+	if (!pack_create_empty(dst_pack_path, 1, &dst_pack) ||
+		fseek(dst_pack, (long)PACK_HEADER_BYTES, SEEK_SET) != 0)
+		goto done;
+	for (i = 0; i < live_count; i++)
+	{
+		unsigned char record[PACK_RECORD_BYTES];
+
+		if (offset > PACK_LIMIT - PACK_RECORD_BYTES ||
+			live[i].stored_size > PACK_LIMIT - PACK_RECORD_BYTES - offset)
+			goto done;
+		memset(record, 0, sizeof(record));
+		key_write(record, &live[i].key);
+		write_u32(record + 16, live[i].stored_size);
+		write_u32(record + 20, live[i].flags);
+		if (fwrite(record, 1, sizeof(record), dst_pack) != sizeof(record) ||
+			!src_pack || fseek(src_pack, (long)live[i].offset, SEEK_SET) != 0 ||
+			!copy_stream_bytes(src_pack, dst_pack, live[i].stored_size, chunk))
+			goto done;
+		live[i].offset = offset + PACK_RECORD_BYTES;
+		offset += PACK_RECORD_BYTES + live[i].stored_size;
+	}
+	if (fclose(dst_pack) != 0)
+	{
+		dst_pack = NULL;
+		goto done;
+	}
+	dst_pack = NULL;
+	if (live_count > 1)
+		qsort(live, (size_t)live_count, sizeof(*live), entry_less);
+	if (!index_write(to_folder, live, live_count, 1))
+		goto done;
+	for (i = 0; i < file_count; i++)
+	{
+		char dst_tag_path[MAXIMUM_PATH_LENGTH];
+
+		folder_file(to_folder, files[i], dst_tag_path, sizeof(dst_tag_path));
+		if (!port_tag_profiles_file_write(dst_tag_path, tag_bytes[i], tag_sizes[i]))
+			goto done;
+	}
+	ok = 1;
+
+done:
+	if (dst_pack)
+		fclose(dst_pack);
+	if (src_pack)
+		fclose(src_pack);
+	free(chunk);
+	free(live);
+	free(needed);
+	free(src_entries);
+	free_tag_buffers(tag_bytes, tag_sizes, file_count);
+	return ok;
+}
+
+int port_tag_store_merge(const char *delta_folder, const char *target_folder,
+	const char *const *src_files, const char *const *dst_files, long file_count)
+{
+	char src_pack_path[MAXIMUM_PATH_LENGTH];
+	char dst_pack_path[MAXIMUM_PATH_LENGTH];
+	FILE *src_pack = NULL;
+	FILE *dst_pack = NULL;
+	struct store_entry *src_entries = NULL;
+	struct store_entry *dst_entries = NULL;
+	long src_count = 0;
+	long dst_count = 0;
+	long dst_sorted_count = 0;
+	unsigned long src_gen = 0;
+	unsigned long src_end = PACK_HEADER_BYTES;
+	unsigned long dst_gen = 1;
+	unsigned long dst_end = PACK_HEADER_BYTES;
+	unsigned char *needed = NULL;
+	unsigned char **tag_bytes = NULL;
+	unsigned long *tag_sizes = NULL;
+	unsigned char *stored_buf = NULL;
+	unsigned long stored_cap = 0;
+	unsigned char *verify_buf = NULL;
+	unsigned long verify_cap = 0;
+	long add_count = 0;
+	int dst_existed = 0;
+	unsigned long projected_end;
+	long i;
+	int ok = 0;
+
+	if (!delta_folder || !target_folder || file_count < 0 || (file_count > 0 && !src_files))
+		return 0;
+	if (file_count == 0)
+		return 1;
+	if (dst_files)
+	{
+		for (i = 0; i < file_count; i++)
+		{
+			size_t len;
+
+			if (!dst_files[i] || strchr(dst_files[i], '/') || strchr(dst_files[i], '\\') || strstr(dst_files[i], ".."))
+				return 0;
+			len = strlen(dst_files[i]);
+			if (len < strlen(PORT_TAG_STORE_EXTENSION) ||
+				strcmp(dst_files[i] + len - strlen(PORT_TAG_STORE_EXTENSION), PORT_TAG_STORE_EXTENSION))
+				return 0;
+		}
+	}
+	folder_file(delta_folder, PACK_NAME, src_pack_path, sizeof(src_pack_path));
+	src_pack = fopen(src_pack_path, "rb");
+	if (src_pack && !folder_entries(delta_folder, src_pack, &src_entries, &src_count, &src_gen, &src_end))
+		goto done;
+	needed = malloc((size_t)(src_count ? src_count : 1));
+	if (!needed)
+		goto done;
+	memset(needed, 0, (size_t)(src_count ? src_count : 1));
+	if (!scan_tagref_files(delta_folder, src_files, file_count, src_entries, src_count, needed, 1, &tag_bytes, &tag_sizes))
+		goto done;
+
+	folder_file(target_folder, PACK_NAME, dst_pack_path, sizeof(dst_pack_path));
+	dst_pack = fopen(dst_pack_path, "rb");
+	if (dst_pack)
+	{
+		dst_existed = 1;
+		if (!folder_entries(target_folder, dst_pack, &dst_entries, &dst_count, &dst_gen, &dst_end))
+			goto done;
+		fclose(dst_pack);
+		dst_pack = NULL;
+	}
+	dst_sorted_count = dst_count;
+	projected_end = dst_end;
+
+	/* Verify every genuinely new region against its content key before touching target_folder. */
+	for (i = 0; i < src_count; i++)
+	{
+		struct store_key actual;
+
+		if (!needed[i] || (dst_entries && entry_find(dst_entries, dst_sorted_count, &src_entries[i].key) >= 0))
+		{
+			needed[i] = 0;
+			continue;
+		}
+		if (!src_pack ||
+			projected_end > PACK_LIMIT - PACK_RECORD_BYTES ||
+			src_entries[i].stored_size > PACK_LIMIT - PACK_RECORD_BYTES - projected_end)
+			goto done;
+		if (!buffer_room(&stored_buf, &stored_cap, src_entries[i].stored_size) ||
+			!buffer_room(&verify_buf, &verify_cap, src_entries[i].key.size) ||
+			fseek(src_pack, (long)src_entries[i].offset, SEEK_SET) != 0 ||
+			fread(stored_buf, 1, src_entries[i].stored_size, src_pack) != src_entries[i].stored_size)
+			goto done;
+		if (src_entries[i].flags & STORED_DEFLATED)
+		{
+			if (!inflate_bytes(stored_buf, src_entries[i].stored_size, verify_buf, src_entries[i].key.size))
+				goto done;
+		}
+		else
+			memcpy(verify_buf, stored_buf, src_entries[i].key.size);
+		key_make(verify_buf, src_entries[i].key.size, &actual);
+		if (key_compare(&actual, &src_entries[i].key) != 0)
+		{
+			platform_log("tag injector: delta region in %s failed key verification", delta_folder);
+			goto done;
+		}
+		projected_end += PACK_RECORD_BYTES + src_entries[i].stored_size;
+		add_count++;
+	}
+
+	if (add_count > 0 || !dst_existed)
+	{
+		if (add_count > 0)
+		{
+			struct store_entry *grown = realloc(dst_entries, (size_t)(dst_count + add_count) * sizeof(*grown));
+
+			if (!grown)
+				goto done;
+			dst_entries = grown;
+		}
+		dst_pack = fopen(dst_pack_path, "r+b");
+		if (!dst_pack && !pack_create_empty(dst_pack_path, dst_gen, &dst_pack))
+			goto done;
+		for (i = 0; i < src_count && add_count > 0; i++)
+		{
+			unsigned char record[PACK_RECORD_BYTES];
+			struct store_entry *added;
+
+			if (!needed[i])
+				continue;
+			if (!buffer_room(&stored_buf, &stored_cap, src_entries[i].stored_size) ||
+				fseek(src_pack, (long)src_entries[i].offset, SEEK_SET) != 0 ||
+				fread(stored_buf, 1, src_entries[i].stored_size, src_pack) != src_entries[i].stored_size)
+				goto done;
+			memset(record, 0, sizeof(record));
+			key_write(record, &src_entries[i].key);
+			write_u32(record + 16, src_entries[i].stored_size);
+			write_u32(record + 20, src_entries[i].flags);
+			if (fseek(dst_pack, (long)dst_end, SEEK_SET) != 0 ||
+				fwrite(record, 1, sizeof(record), dst_pack) != sizeof(record) ||
+				fwrite(stored_buf, 1, src_entries[i].stored_size, dst_pack) != src_entries[i].stored_size)
+				goto done;
+			added = &dst_entries[dst_count++];
+			added->key = src_entries[i].key;
+			added->offset = dst_end + PACK_RECORD_BYTES;
+			added->stored_size = src_entries[i].stored_size;
+			added->flags = src_entries[i].flags;
+			dst_end += PACK_RECORD_BYTES + src_entries[i].stored_size;
+		}
+		if (fclose(dst_pack) != 0)
+		{
+			dst_pack = NULL;
+			goto done;
+		}
+		dst_pack = NULL;
+		if (dst_count > 1)
+			qsort(dst_entries, (size_t)dst_count, sizeof(*dst_entries), entry_less);
+		if (!index_write(target_folder, dst_entries, dst_count, dst_gen))
+			goto done;
+	}
+
+	for (i = 0; i < file_count; i++)
+	{
+		char dst_tag_path[MAXIMUM_PATH_LENGTH];
+		const char *dst_name = dst_files ? dst_files[i] : src_files[i];
+
+		folder_file(target_folder, dst_name, dst_tag_path, sizeof(dst_tag_path));
+		if (!port_tag_profiles_file_write(dst_tag_path, tag_bytes[i], tag_sizes[i]))
+			goto done;
+	}
+	ok = 1;
+
+done:
+	if (dst_pack)
+		fclose(dst_pack);
+	if (src_pack)
+		fclose(src_pack);
+	free(verify_buf);
+	free(stored_buf);
+	free(needed);
+	free(dst_entries);
+	free(src_entries);
+	free_tag_buffers(tag_bytes, tag_sizes, file_count);
+	return ok;
 }

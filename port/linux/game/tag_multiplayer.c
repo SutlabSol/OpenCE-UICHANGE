@@ -691,6 +691,7 @@ static boolean share_build(
 	tag_multiplayer.hosted_serial++;
 	/* (and its manifest, by which a client with a downloaded profile of it
 	downloads only what it has not got: tag_share2.c) */
+	tag_share2_hosted_size(hosted->size);
 	tag_share2_hosted(profile, hosted->hash);
 	error(_error_silent, "tag multiplayer: shared %ld %s of %s as %s, %lu bytes, in %lu ms", shared,
 		kind == _played_multiplayer ? "weapons" : "tags", port_tag_profiles_name(profile), hosted->id, hosted->size,
@@ -810,6 +811,7 @@ static void host_build(
 	tag_multiplayer.wanted_signature = tag_multiplayer.built_signature;
 	csmemset(&tag_multiplayer.hosted, 0, sizeof(tag_multiplayer.hosted));
 	tag_multiplayer.hosted_serial++;
+	tag_share2_hosted_size(0);
 	tag_share2_hosted(NONE, NULL);
 	if (tag_multiplayer.built_signature)
 		share_build(kind, mp_profile, profile);
@@ -861,6 +863,7 @@ static void host_update(
 	{
 		host_build();
 	}
+	tag_share2_update();
 	/* (the one made stays the game's until another is made: every machine
 	plays it alike meanwhile) */
 	active = hosted->active && takes;
