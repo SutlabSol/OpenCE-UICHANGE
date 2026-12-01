@@ -44,6 +44,7 @@ long port_tag_profiles_share_manifest(char const *share_folder, char const *id, 
 	int unreliable, char const *const *authors, int author_count, char *text, unsigned long text_size);
 long port_tag_profiles_share_manifest_from(long profile, char const *share_folder, char const *id, char const *owner,
 	long revision, int unreliable, char const *const *authors, int author_count, char *text, unsigned long text_size);
+int port_tag_profiles_manifest_verify(char const *raw_manifest, unsigned long raw_len);
 long port_tag_profiles_share_delta_build(char const *share_folder, long const *tags, long count, char const *archive);
 long port_tag_profiles_share_delta_build_packed(char const *share_folder, long const *tags, long count,
 	char const *archive);
@@ -834,8 +835,16 @@ void tag_share2_handle_message(
 		client.received += message.count;
 		if (client.received == client.total)
 		{
+			int trust = port_tag_profiles_manifest_verify(client.text, client.total);
+
 			client.complete = TRUE;
 			client.parsed = manifest_parse();
+			if (client.parsed && trust < 0)
+			{
+				client.manifest.unreliable = TRUE;
+				error(_error_silent, "tag share: manifest failed Ed25519/TOFU check (%s): marked unreliable",
+					client.manifest.id);
+			}
 			error(_error_silent, "tag share: the host's manifest %s: %s, revision %ld, %d tags",
 				client.parsed ? "came" : "is not one", client.manifest.id, client.manifest.revision,
 				client.manifest.tag_count);

@@ -53,6 +53,8 @@ its folder) is given its meta the first time this one scans it.
 #ifndef PORT_TAG_META_H
 #define PORT_TAG_META_H
 
+#include <stddef.h>
+
 #define PORT_TAG_META_FILE "profile.meta.toml"
 #define PORT_TAG_META_FORMAT 1
 #define PORT_TAG_META_ID_DIGITS 32
@@ -108,6 +110,9 @@ struct port_tag_meta
 	long tag_count;
 	/* (the scan's: its file was another folder's, as read) */
 	int moved;
+	/* (Ed25519 manifest identity) optional owner public key & signature */
+	char owner_pubkey[65];
+	char manifest_sig[129];
 };
 
 /* a tag as the scan found it */
@@ -161,5 +166,17 @@ int port_tag_meta_write(const struct port_tag_meta *meta, const char *folder_pat
 void port_tag_meta_dispose(struct port_tag_meta *meta);
 /* digits of `count` random bytes, into `digits` (2 * count + 1) */
 void port_tag_meta_random_digits(char *digits, int count);
+
+/* Ed25519 manifest signing and TOFU owner-key pinning */
+int port_tag_meta_load_or_create_key(const char *profiles_root, unsigned char secret_key[64],
+	unsigned char public_key[32]);
+void port_tag_meta_hex_encode(const unsigned char *bytes, size_t count, char *hex_out);
+int port_tag_meta_hex_decode(const char *hex, unsigned char *bytes_out, size_t count);
+int port_tag_meta_sign_manifest_bytes(const unsigned char secret_key[64], const char *payload, size_t payload_len,
+	char sig_hex_out[129]);
+int port_tag_meta_verify_manifest_bytes(const char *pubkey_hex, const char *sig_hex, const char *payload,
+	size_t payload_len);
+int port_tag_meta_tofu_check_and_pin(const char *profiles_root, const char *pin_key, const char *pubkey_hex,
+	int has_valid_sig);
 
 #endif

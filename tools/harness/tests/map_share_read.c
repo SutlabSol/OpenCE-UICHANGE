@@ -80,6 +80,7 @@ FRAME_UNUSED(frame_hashes_request)
 FRAME_UNUSED(frame_hashes)
 FRAME_UNUSED(frame_capabilities)
 FRAME_UNUSED(frame_block_compressed)
+FRAME_UNUSED(frame_block_zstd)
 
 static void connection_close(struct connection *connection, char const *why)
 {

@@ -3214,6 +3214,20 @@ long port_tag_profiles_share_manifest_from(long profile, const char *share_folde
 		length += (size_t)snprintf(text + length, text_size - length, "tag\t%s\t%s\t%lu\t%s\t%s\n", group, digits,
 			tag->size, map, clean);
 	}
+	{
+		unsigned char secret_key[64];
+		unsigned char public_key[32];
+		char pubkey_hex[65];
+		char sig_hex[129];
+
+		if (length < text_size &&
+			port_tag_meta_load_or_create_key(root, secret_key, public_key) &&
+			port_tag_meta_sign_manifest_bytes(secret_key, text, length, sig_hex))
+		{
+			port_tag_meta_hex_encode(public_key, sizeof(public_key), pubkey_hex);
+			length += (size_t)snprintf(text + length, text_size - length, "pubkey %s\nsig %s\n", pubkey_hex, sig_hex);
+		}
+	}
 	if (length < text_size)
 		length += (size_t)snprintf(text + length, text_size - length, "end\n");
 	profile_dispose(&shared);
@@ -3223,6 +3237,77 @@ long port_tag_profiles_share_manifest_from(long profile, const char *share_folde
 		return -1;
 	}
 	return (long)length;
+}
+
+int port_tag_profiles_manifest_verify(const char *raw_manifest, unsigned long raw_len)
+{
+	char root[MAXIMUM_PATH_LENGTH];
+	char id[PORT_TAG_META_ID_DIGITS + 1];
+	char owner[PORT_TAG_META_CODE_LENGTH];
+	char pubkey[65];
+	char sig[129];
+	unsigned long pubkey_off = 0, sig_off = 0;
+	int have_pubkey = 0, have_sig = 0, sig_ok = 0;
+	unsigned long pos = 0;
+
+	if (!raw_manifest || !raw_len)
+		return -1;
+	id[0] = 0;
+	owner[0] = 0;
+	pubkey[0] = 0;
+	sig[0] = 0;
+	while (pos < raw_len)
+	{
+		unsigned long line_start = pos;
+		unsigned long line_len;
+		while (pos < raw_len && raw_manifest[pos] != '\n')
+			pos++;
+		line_len = pos - line_start;
+		if (pos < raw_len && raw_manifest[pos] == '\n')
+			pos++;
+		if (line_len > 3 && !memcmp(raw_manifest + line_start, "id ", 3))
+		{
+			size_t copy = line_len - 3 < sizeof(id) - 1 ? line_len - 3 : sizeof(id) - 1;
+			memcpy(id, raw_manifest + line_start + 3, copy);
+			id[copy] = 0;
+		}
+		else if (line_len > 6 && !memcmp(raw_manifest + line_start, "owner ", 6))
+		{
+			size_t copy = line_len - 6 < sizeof(owner) - 1 ? line_len - 6 : sizeof(owner) - 1;
+			memcpy(owner, raw_manifest + line_start + 6, copy);
+			owner[copy] = 0;
+		}
+		else if (line_len > 7 && !memcmp(raw_manifest + line_start, "pubkey ", 7))
+		{
+			if (have_pubkey || line_len - 7 != 64)
+				return -1;
+			memcpy(pubkey, raw_manifest + line_start + 7, 64);
+			pubkey[64] = 0;
+			pubkey_off = line_start;
+			have_pubkey = 1;
+		}
+		else if (line_len > 4 && !memcmp(raw_manifest + line_start, "sig ", 4))
+		{
+			if (have_sig || line_len - 4 != 128)
+				return -1;
+			memcpy(sig, raw_manifest + line_start + 4, 128);
+			sig[128] = 0;
+			sig_off = line_start;
+			have_sig = 1;
+		}
+	}
+	if (have_pubkey != have_sig)
+		return -1;
+	if (have_pubkey)
+	{
+		if (sig_off <= pubkey_off)
+			return -1;
+		sig_ok = port_tag_meta_verify_manifest_bytes(pubkey, sig, raw_manifest, (size_t)pubkey_off);
+		if (!sig_ok)
+			return -1;
+	}
+	profiles_root(root, sizeof(root));
+	return port_tag_meta_tofu_check_and_pin(root, owner[0] ? owner : id, have_pubkey ? pubkey : NULL, sig_ok);
 }
 
 long port_tag_profiles_share_manifest(const char *share_folder, const char *id, const char *owner, long revision,

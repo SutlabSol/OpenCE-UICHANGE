@@ -129,4 +129,18 @@ void map_archive_choose(int place);
 int map_archive_back(void);
 void map_archive_search(char const *text);
 
+/* Overrides the archive HTTP host, port, and path prefix (NULL/0 resets defaults). */
+void map_archive_set_endpoint(char const *host, int port, char const *path_prefix);
+
+/* Synchronous direct download (4-worker parallel Range when supported + BLAKE2b verification). */
+int map_archive_download_direct(char const *map_name, unsigned long long expected_size,
+	uint8_t const expected_blake2b[32], char const *custom_maps_dir, char const *file_name,
+	char *error, int error_size);
+
+/* Sparse Custom Edition (v609) HTTP Range fetch: pulls only the header and tag data section
+   (plus requested ranges) when smaller than 60% of the map and Range is supported. */
+int map_archive_fetch_sparse_ce(char const *map_name, unsigned long long expected_size,
+	char const *const *tag_paths, int tag_count, char const *out_path,
+	unsigned long long *bytes_fetched_out, char *error, int error_size);
+
 #endif

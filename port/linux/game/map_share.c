@@ -79,6 +79,7 @@ a part file to open) it leaves for that thread.
 #include "cache_file_formats.h"
 #include "network_extensions.h"
 #include "forge_delta.h"
+#include "../src/port_zstd.h"
 #include "custom_edition_cache.h"
 #include "custom_edition_maps.h"
 #include "map_share.h"
@@ -249,14 +250,16 @@ enum
 	_frame_hashes_request,
 	_frame_hashes,
 	_frame_keep_alive,
-	/* additive V2 codec capability bitmask and compressed piece slices */
+	/* additive V2/V3 codec capability bitmask and compressed piece slices */
 	_frame_capabilities,
 	_frame_block_compressed,
+	_frame_block_zstd,
 };
 
 #define FRAME_MAGIC 0x3153484DUL /* 'MHS1' */
 #define FRAME_VERSION 1
 #define MAP_SHARE_CODEC_ZLIB 1UL
+#define MAP_SHARE_CODEC_ZSTD 2UL
 #define MAP_SHARE_ZLEVEL 3
 
 enum
@@ -1346,7 +1349,7 @@ static void send_capabilities(
 	if (!config_boolean("network.map_share_compress") || !frame_room(connection, 4))
 		return;
 	body = frame_begin(connection, _frame_capabilities, 4);
-	put_long(body, MAP_SHARE_CODEC_ZLIB);
+	put_long(body, MAP_SHARE_CODEC_ZLIB | MAP_SHARE_CODEC_ZSTD);
 }
 
 static void send_hello(
@@ -3706,6 +3709,44 @@ static boolean inflate_piece(
 	return TRUE;
 }
 
+static boolean serving_compress_piece_zstd(
+	byte const *in,
+	unsigned long in_size,
+	byte **out_buf,
+	unsigned long *out_size)
+{
+	size_t cap;
+	byte *buf;
+	size_t zlen;
+
+	if (in_size < 64)
+		return FALSE;
+	cap = port_zstd_compress_bound((size_t)in_size);
+	if (!cap || cap > MAP_SHARE_PIECE_BYTES * 2UL)
+		return FALSE;
+	buf = (byte *)malloc(cap);
+	if (!buf)
+		return FALSE;
+	zlen = port_zstd_compress(buf, cap, in, (size_t)in_size, MAP_SHARE_ZLEVEL);
+	if (!zlen || zlen >= (size_t)in_size)
+	{
+		free(buf);
+		return FALSE;
+	}
+	*out_buf = buf;
+	*out_size = (unsigned long)zlen;
+	return TRUE;
+}
+
+static boolean zstd_piece(
+	byte const *in,
+	unsigned long in_size,
+	byte *out,
+	unsigned long piece_bytes)
+{
+	return port_zstd_decompress_exact(out, (size_t)piece_bytes, in, (size_t)in_size) != 0;
+}
+
 static void frame_capabilities(
 	struct connection *connection,
 	byte const *body,
@@ -3715,7 +3756,7 @@ static void frame_capabilities(
 		return;
 	connection->caps_heard = TRUE;
 	if (config_boolean("network.map_share_compress"))
-		connection->remote_codecs = get_long(body) & MAP_SHARE_CODEC_ZLIB;
+		connection->remote_codecs = get_long(body) & (MAP_SHARE_CODEC_ZLIB | MAP_SHARE_CODEC_ZSTD);
 }
 
 static void frame_block(
@@ -3834,6 +3875,83 @@ static void frame_block_compressed(
 		if (connection->source != NONE)
 			download->sources[connection->source].banned = TRUE;
 		connection_close(connection, "a corrupt compressed piece");
+		return;
+	}
+	free(request->compressed_buffer);
+	request->compressed_buffer = NULL;
+	finish_piece(connection, index, request, piece_bytes);
+}
+
+static void frame_block_zstd(
+	struct connection *connection,
+	byte const *body,
+	long size)
+{
+	struct download *download = &map_share_globals.download;
+	struct download_file *file;
+	struct request *request = NULL;
+	unsigned long compressed_total;
+	unsigned long offset;
+	unsigned long bytes;
+	unsigned long piece_bytes;
+	short index;
+	long piece;
+
+	if (!config_boolean("network.map_share_compress") || !(connection->remote_codecs & MAP_SHARE_CODEC_ZSTD))
+	{
+		connection_close(connection, "unexpected zstd block");
+		return;
+	}
+	if (size <= 13 || body[0] >= connection->file_count || connection->download_file[body[0]] == NONE)
+		return;
+	piece = (long)get_long(body + 1);
+	compressed_total = get_long(body + 5);
+	offset = get_long(body + 9);
+	bytes = (unsigned long)(size - 13);
+	for (index = 0; index < connection->request_count; index++)
+	{
+		if (connection->requests[index].file == connection->download_file[body[0]] &&
+			connection->requests[index].piece == piece)
+		{
+			request = &connection->requests[index];
+			break;
+		}
+	}
+	if (!request)
+		return;
+	file = &download->files[request->file];
+	piece_bytes = MIN(MAP_SHARE_PIECE_BYTES, file->size - (unsigned long)piece * MAP_SHARE_PIECE_BYTES);
+	if (!compressed_total || compressed_total >= piece_bytes ||
+		(request->received && (!request->compressed || request->compressed_size != compressed_total)) ||
+		offset != request->received || !bytes || bytes > compressed_total - offset)
+	{
+		connection_close(connection, "a compressed block out of place");
+		return;
+	}
+	if (!offset)
+	{
+		request->compressed_buffer = malloc(compressed_total);
+		if (!request->compressed_buffer)
+		{
+			connection_close(connection, "out of memory");
+			return;
+		}
+		request->compressed = TRUE;
+		request->compressed_size = compressed_total;
+	}
+	csmemcpy(request->compressed_buffer + offset, body + 13, bytes);
+	request->received += bytes;
+	connection->bytes_in += bytes;
+	request->asked_at = system_milliseconds();
+	if (request->received < compressed_total)
+		return;
+	if (!zstd_piece(request->compressed_buffer, compressed_total, request->buffer, piece_bytes))
+	{
+		free(request->compressed_buffer);
+		request->compressed_buffer = NULL;
+		if (connection->source != NONE)
+			download->sources[connection->source].banned = TRUE;
+		connection_close(connection, "a corrupt zstd piece");
 		return;
 	}
 	free(request->compressed_buffer);
@@ -3988,6 +4106,7 @@ static void connection_read(
 			case _frame_hashes: frame_hashes(connection, body, size); break;
 			case _frame_capabilities: frame_capabilities(connection, body, size); break;
 			case _frame_block_compressed: frame_block_compressed(connection, body, size); break;
+			case _frame_block_zstd: frame_block_zstd(connection, body, size); break;
 			}
 		}
 		if (!connection->used)
@@ -4271,7 +4390,8 @@ static void serve_blocks(
 				continue;
 			}
 			serving = &connection->serving[0];
-			if (!serving->offset && !serving->compressed && (connection->remote_codecs & MAP_SHARE_CODEC_ZLIB) &&
+			if (!serving->offset && !serving->compressed &&
+				(connection->remote_codecs & (MAP_SHARE_CODEC_ZLIB | MAP_SHARE_CODEC_ZSTD)) &&
 				config_boolean("network.map_share_compress"))
 			{
 				unsigned long file_size = serving_file_size(connection, serving->file);
@@ -4301,17 +4421,25 @@ static void serve_blocks(
 						continue;
 					}
 					compressed_this_frame = TRUE;
-					if (serving_compress_piece(piece_raw_storage, piece_bytes, &serving->compressed_buffer,
+					if ((connection->remote_codecs & MAP_SHARE_CODEC_ZSTD) &&
+						serving_compress_piece_zstd(piece_raw_storage, piece_bytes, &serving->compressed_buffer,
 						&serving->compressed_size))
 					{
-						serving->compressed = TRUE;
+						serving->compressed = 2;
+					}
+					else if ((connection->remote_codecs & MAP_SHARE_CODEC_ZLIB) &&
+						serving_compress_piece(piece_raw_storage, piece_bytes, &serving->compressed_buffer,
+						&serving->compressed_size))
+					{
+						serving->compressed = 1;
 					}
 				}
 			}
 			if (serving->compressed)
 			{
+				byte ftype = (byte)(serving->compressed == 2 ? _frame_block_zstd : _frame_block_compressed);
 				bytes = MIN(MAP_SHARE_BLOCK_BYTES, serving->compressed_size - serving->offset);
-				body = frame_begin(connection, _frame_block_compressed, 13 + (long)bytes);
+				body = frame_begin(connection, ftype, 13 + (long)bytes);
 				body[0] = (byte)serving->file;
 				put_long(body + 1, (unsigned long)serving->piece);
 				put_long(body + 5, serving->compressed_size);

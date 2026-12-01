@@ -40,6 +40,7 @@ files are untrusted, and may come from elsewhere.
 #include "platform.h"
 #include "port_tag_profiles.h"
 #include "port_tag_store.h"
+#include "port_zstd.h"
 #include "posix.h"
 
 #include "zlib_prefixed.h"
@@ -69,11 +70,14 @@ zlib_prefixed.h). */
 #define PACK_NAME "tags.pack"
 #define INDEX_NAME "tags.index"
 
-/* stored by zlib (else as it is) */
+/* stored by zlib (1) or Zstandard (2), else raw (0) */
+#define STORED_RAW 0
 #define STORED_DEFLATED 1
+#define STORED_ZSTD 2
 /* zlib's level: its default, a few times faster than its best for a few
 percent */
 #define COMPRESSION_LEVEL 6
+#define ZSTD_COMPRESSION_LEVEL 3
 
 /* a pack, a tag file, a region, and uncompressed tag metadata at most */
 #define PACK_LIMIT 0x7F000000UL
@@ -353,10 +357,11 @@ static int pack_scan(FILE *pack, unsigned long pack_size, struct store_entry **e
 		entry.stored_size = read_u32(record + 16);
 		entry.flags = read_u32(record + 20);
 		entry.offset = offset + PACK_RECORD_BYTES;
-		if (entry.key.size > REGION_LIMIT || entry.flags & ~(unsigned long)STORED_DEFLATED ||
+		if (entry.key.size > REGION_LIMIT ||
+			(entry.flags != STORED_RAW && entry.flags != STORED_DEFLATED && entry.flags != STORED_ZSTD) ||
 			read_u32(record + 24) || read_u32(record + 28) ||
-			(!(entry.flags & STORED_DEFLATED) && entry.stored_size != entry.key.size) ||
-			((entry.flags & STORED_DEFLATED) && (!entry.stored_size || entry.stored_size >= entry.key.size)) ||
+			(entry.flags == STORED_RAW && entry.stored_size != entry.key.size) ||
+			(entry.flags != STORED_RAW && (!entry.stored_size || entry.stored_size >= entry.key.size)) ||
 			entry.stored_size > pack_size - entry.offset)
 			break;
 		if (*count == capacity)
@@ -432,8 +437,9 @@ static int folder_entries(const char *folder, FILE *pack, struct store_entry **e
 		found->offset = read_u32(bytes + 16);
 		found->stored_size = read_u32(bytes + 20);
 		found->flags = read_u32(bytes + 24);
-		fits = found->key.size <= REGION_LIMIT && !(found->flags & ~(unsigned long)STORED_DEFLATED) &&
-			(found->flags & STORED_DEFLATED ?
+		fits = found->key.size <= REGION_LIMIT &&
+			(found->flags == STORED_RAW || found->flags == STORED_DEFLATED || found->flags == STORED_ZSTD) &&
+			(found->flags != STORED_RAW ?
 				(found->stored_size > 0 && found->stored_size < found->key.size) :
 				found->stored_size == found->key.size) &&
 			found->offset >= PACK_HEADER_BYTES + PACK_RECORD_BYTES && found->offset <= pack_size &&
@@ -493,7 +499,7 @@ static int index_write(const char *folder, const struct store_entry *entries, lo
 
 /* `size` bytes compressed into *compressed (kept for reuse), when that
 makes them an eighth smaller: their stored size, and their flags */
-static unsigned long store_bytes(const unsigned char *bytes, unsigned long size, unsigned char **compressed,
+static unsigned long store_bytes_zlib(const unsigned char *bytes, unsigned long size, unsigned char **compressed,
 	unsigned long *capacity, unsigned long *flags)
 {
 	z_stream strm;
@@ -529,6 +535,25 @@ static unsigned long store_bytes(const unsigned char *bytes, unsigned long size,
 	return (unsigned long)strm.total_out;
 }
 
+static unsigned long store_bytes(const unsigned char *bytes, unsigned long size, unsigned char **compressed,
+	unsigned long *capacity, unsigned long *flags)
+{
+	size_t bound;
+	size_t zlen;
+
+	*flags = 0;
+	if (size < 64)
+		return size;
+	bound = port_zstd_compress_bound((size_t)size);
+	if (!bound || bound > REGION_LIMIT || !buffer_room(compressed, capacity, (unsigned long)bound))
+		return size;
+	zlen = port_zstd_compress(*compressed, bound, bytes, (size_t)size, ZSTD_COMPRESSION_LEVEL);
+	if (!zlen || zlen > (size_t)(size - size / 8))
+		return size;
+	*flags = STORED_ZSTD;
+	return (unsigned long)zlen;
+}
+
 /* inflates `stored_size` bytes into `size` at destination using strict streaming
 inflate; 0 unless the stream completes at exact input/output byte counts */
 static int inflate_bytes(const unsigned char *stored, unsigned long stored_size, unsigned char *destination,
@@ -556,6 +581,24 @@ static int inflate_bytes(const unsigned char *stored, unsigned long stored_size,
 	rc = inflate(&strm, Z_FINISH);
 	inflateEnd(&strm);
 	return rc == Z_STREAM_END && strm.avail_in == 0 && strm.total_out == size;
+}
+
+static int decode_stored_bytes(unsigned long flags, const unsigned char *stored, unsigned long stored_size,
+	unsigned char *destination, unsigned long size)
+{
+	if (flags == STORED_RAW)
+	{
+		if (stored_size != size || (!destination && size > 0))
+			return 0;
+		if (size)
+			memcpy(destination, stored, (size_t)size);
+		return 1;
+	}
+	if (flags == STORED_DEFLATED)
+		return inflate_bytes(stored, stored_size, destination, size);
+	if (flags == STORED_ZSTD)
+		return port_zstd_decompress_exact(destination, (size_t)size, stored, (size_t)stored_size);
+	return 0;
 }
 
 /* a folder's pack and index, read for its bundles to be (the one of that
@@ -644,11 +687,12 @@ static const unsigned char *region_bytes(long folder, long entry)
 	if (!buffer_room(&port_tag_store.region, &port_tag_store.region_capacity, wanted->key.size) ||
 		fseek(found->pack, (long)wanted->offset, SEEK_SET) != 0)
 		return NULL;
-	if (wanted->flags & STORED_DEFLATED)
+	if (wanted->flags != STORED_RAW)
 	{
 		if (!buffer_room(&port_tag_store.stored, &port_tag_store.stored_capacity, wanted->stored_size) ||
 			fread(port_tag_store.stored, 1, wanted->stored_size, found->pack) != wanted->stored_size ||
-			!inflate_bytes(port_tag_store.stored, wanted->stored_size, port_tag_store.region, wanted->key.size))
+			!decode_stored_bytes(wanted->flags, port_tag_store.stored, wanted->stored_size,
+				port_tag_store.region, wanted->key.size))
 			return NULL;
 	}
 	else if (fread(port_tag_store.region, 1, wanted->key.size, found->pack) != wanted->key.size)
@@ -673,13 +717,14 @@ static const unsigned char *handle_tags(long handle)
 {
 	struct store_handle *found = &port_tag_store.handles[handle];
 
-	if (!(found->tags_flags & STORED_DEFLATED))
+	if (found->tags_flags == STORED_RAW)
 		return found->tags;
 	if (port_tag_store.tags_handle == handle)
 		return port_tag_store.tags;
 	port_tag_store.tags_handle = -1;
 	if (!buffer_room(&port_tag_store.tags, &port_tag_store.tags_capacity, found->tags_size) ||
-		!inflate_bytes(found->tags, found->tags_stored_size, port_tag_store.tags, found->tags_size))
+		!decode_stored_bytes(found->tags_flags, found->tags, found->tags_stored_size,
+			port_tag_store.tags, found->tags_size))
 		return NULL;
 	port_tag_store.tags_handle = handle;
 	return port_tag_store.tags;
@@ -707,8 +752,8 @@ static int tag_file_parse(const unsigned char *bytes, unsigned long size, unsign
 	*tags_flags = read_u32(bytes + 20);
 	region_count = read_u32(bytes + 24);
 	if (*bundle_size > 0x7FFFFFFFUL || *tags_size > *bundle_size || *tags_size > TAGS_UNCOMPRESSED_LIMIT ||
-		*tags_flags & ~(unsigned long)STORED_DEFLATED ||
-		(*tags_flags & STORED_DEFLATED ?
+		(*tags_flags != STORED_RAW && *tags_flags != STORED_DEFLATED && *tags_flags != STORED_ZSTD) ||
+		(*tags_flags != STORED_RAW ?
 			(!*tags_stored_size || *tags_stored_size >= *tags_size) :
 			*tags_stored_size != *tags_size) ||
 		region_count > (size - TAG_FILE_HEADER_BYTES) / TAG_FILE_REGION_BYTES ||
@@ -1422,12 +1467,12 @@ static int scan_tagref_files(const char *folder, const char *const *files, long 
 			break;
 		}
 		sizes_list[i] = file_bytes_size;
-		if (verify_tags && (tags_flags & STORED_DEFLATED))
+		if (verify_tags && tags_flags != STORED_RAW)
 		{
 			const unsigned char *stored_tags = bytes_list[i] + TAG_FILE_HEADER_BYTES +
 				(unsigned long)region_count * TAG_FILE_REGION_BYTES;
 			if (!buffer_room(&verify_buf, &verify_cap, tags_size) ||
-				!inflate_bytes(stored_tags, tags_stored_size, verify_buf, tags_size))
+				!decode_stored_bytes(tags_flags, stored_tags, tags_stored_size, verify_buf, tags_size))
 			{
 				free(places);
 				free(keys);
@@ -1462,8 +1507,8 @@ static int scan_tagref_files(const char *folder, const char *const *files, long 
 	return 1;
 }
 
-int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
-	const char *const *files, long file_count)
+int port_tag_store_export_subset_compat(const char *from_folder, const char *to_folder,
+	const char *const *files, long file_count, int legacy_zlib_only)
 {
 	char src_pack_path[MAXIMUM_PATH_LENGTH];
 	char dst_pack_path[MAXIMUM_PATH_LENGTH];
@@ -1480,6 +1525,10 @@ int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
 	unsigned char **tag_bytes = NULL;
 	unsigned long *tag_sizes = NULL;
 	unsigned char *chunk = NULL;
+	unsigned char *trans_raw = NULL;
+	unsigned long trans_raw_cap = 0;
+	unsigned char *trans_z = NULL;
+	unsigned long trans_z_cap = 0;
 	long i;
 	int ok = 0;
 
@@ -1515,18 +1564,47 @@ int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
 	for (i = 0; i < live_count; i++)
 	{
 		unsigned char record[PACK_RECORD_BYTES];
+		unsigned long out_stored = live[i].stored_size;
+		unsigned long out_flags = live[i].flags;
 
-		if (offset > PACK_LIMIT - PACK_RECORD_BYTES ||
-			live[i].stored_size > PACK_LIMIT - PACK_RECORD_BYTES - offset)
+		if (!src_pack || fseek(src_pack, (long)live[i].offset, SEEK_SET) != 0)
 			goto done;
-		memset(record, 0, sizeof(record));
-		key_write(record, &live[i].key);
-		write_u32(record + 16, live[i].stored_size);
-		write_u32(record + 20, live[i].flags);
-		if (fwrite(record, 1, sizeof(record), dst_pack) != sizeof(record) ||
-			!src_pack || fseek(src_pack, (long)live[i].offset, SEEK_SET) != 0 ||
-			!copy_stream_bytes(src_pack, dst_pack, live[i].stored_size, chunk))
-			goto done;
+		if (legacy_zlib_only && live[i].flags == STORED_ZSTD)
+		{
+			const unsigned char *write_ptr;
+
+			if (!buffer_room(&trans_z, &trans_z_cap, live[i].stored_size) ||
+				!buffer_room(&trans_raw, &trans_raw_cap, live[i].key.size) ||
+				fread(trans_z, 1, live[i].stored_size, src_pack) != live[i].stored_size ||
+				!port_zstd_decompress_exact(trans_raw, (size_t)live[i].key.size, trans_z, (size_t)live[i].stored_size))
+				goto done;
+			out_stored = store_bytes_zlib(trans_raw, live[i].key.size, &trans_z, &trans_z_cap, &out_flags);
+			write_ptr = (out_flags == STORED_DEFLATED) ? trans_z : trans_raw;
+			if (offset > PACK_LIMIT - PACK_RECORD_BYTES || out_stored > PACK_LIMIT - PACK_RECORD_BYTES - offset)
+				goto done;
+			memset(record, 0, sizeof(record));
+			key_write(record, &live[i].key);
+			write_u32(record + 16, out_stored);
+			write_u32(record + 20, out_flags);
+			if (fwrite(record, 1, sizeof(record), dst_pack) != sizeof(record) ||
+				fwrite(write_ptr, 1, out_stored, dst_pack) != out_stored)
+				goto done;
+			live[i].stored_size = out_stored;
+			live[i].flags = out_flags;
+		}
+		else
+		{
+			if (offset > PACK_LIMIT - PACK_RECORD_BYTES ||
+				out_stored > PACK_LIMIT - PACK_RECORD_BYTES - offset)
+				goto done;
+			memset(record, 0, sizeof(record));
+			key_write(record, &live[i].key);
+			write_u32(record + 16, out_stored);
+			write_u32(record + 20, out_flags);
+			if (fwrite(record, 1, sizeof(record), dst_pack) != sizeof(record) ||
+				!copy_stream_bytes(src_pack, dst_pack, out_stored, chunk))
+				goto done;
+		}
 		live[i].offset = offset + PACK_RECORD_BYTES;
 		offset += PACK_RECORD_BYTES + live[i].stored_size;
 	}
@@ -1543,14 +1621,46 @@ int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
 	for (i = 0; i < file_count; i++)
 	{
 		char dst_tag_path[MAXIMUM_PATH_LENGTH];
+		const unsigned char *write_buf = tag_bytes[i];
+		unsigned long write_len = tag_sizes[i];
+		unsigned char *rebuilt = NULL;
 
+		if (legacy_zlib_only && write_len >= TAG_FILE_HEADER_BYTES &&
+			read_u32(write_buf + 20) == STORED_ZSTD)
+		{
+			unsigned long tags_sz = read_u32(write_buf + 12);
+			unsigned long tags_st = read_u32(write_buf + 16);
+			unsigned long rcount = read_u32(write_buf + 24);
+			unsigned long hdr_bytes = TAG_FILE_HEADER_BYTES + rcount * TAG_FILE_REGION_BYTES;
+			unsigned long new_st, new_fl;
+
+			if (!buffer_room(&trans_raw, &trans_raw_cap, tags_sz) ||
+				!port_zstd_decompress_exact(trans_raw, (size_t)tags_sz, write_buf + hdr_bytes, (size_t)tags_st))
+				goto done;
+			new_st = store_bytes_zlib(trans_raw, tags_sz, &trans_z, &trans_z_cap, &new_fl);
+			rebuilt = malloc((size_t)(hdr_bytes + new_st));
+			if (!rebuilt)
+				goto done;
+			memcpy(rebuilt, write_buf, hdr_bytes);
+			write_u32(rebuilt + 16, new_st);
+			write_u32(rebuilt + 20, new_fl);
+			memcpy(rebuilt + hdr_bytes, new_fl == STORED_DEFLATED ? trans_z : trans_raw, new_st);
+			write_buf = rebuilt;
+			write_len = hdr_bytes + new_st;
+		}
 		folder_file(to_folder, files[i], dst_tag_path, sizeof(dst_tag_path));
-		if (!port_tag_profiles_file_write(dst_tag_path, tag_bytes[i], tag_sizes[i]))
+		if (!port_tag_profiles_file_write(dst_tag_path, write_buf, write_len))
+		{
+			free(rebuilt);
 			goto done;
+		}
+		free(rebuilt);
 	}
 	ok = 1;
 
 done:
+	free(trans_z);
+	free(trans_raw);
 	if (dst_pack)
 		fclose(dst_pack);
 	if (src_pack)
@@ -1561,6 +1671,12 @@ done:
 	free(src_entries);
 	free_tag_buffers(tag_bytes, tag_sizes, file_count);
 	return ok;
+}
+
+int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
+	const char *const *files, long file_count)
+{
+	return port_tag_store_export_subset_compat(from_folder, to_folder, files, file_count, 0);
 }
 
 int port_tag_store_merge(const char *delta_folder, const char *target_folder,
@@ -1653,9 +1769,10 @@ int port_tag_store_merge(const char *delta_folder, const char *target_folder,
 			fseek(src_pack, (long)src_entries[i].offset, SEEK_SET) != 0 ||
 			fread(stored_buf, 1, src_entries[i].stored_size, src_pack) != src_entries[i].stored_size)
 			goto done;
-		if (src_entries[i].flags & STORED_DEFLATED)
+		if (src_entries[i].flags != STORED_RAW)
 		{
-			if (!inflate_bytes(stored_buf, src_entries[i].stored_size, verify_buf, src_entries[i].key.size))
+			if (!decode_stored_bytes(src_entries[i].flags, stored_buf, src_entries[i].stored_size,
+				verify_buf, src_entries[i].key.size))
 				goto done;
 		}
 		else

@@ -74,6 +74,7 @@ static long port_tag_profiles_share_manifest(char const *f, char const *id, char
 { (void)f; (void)id; (void)o; (void)r; (void)u; (void)a; (void)c; snprintf(t, s, "OCEM 1\nid 0123456789abcdef0123456789abcdef\nend\n"); return (long)strlen(t); }
 static long port_tag_profiles_share_manifest_from(long p, char const *f, char const *id, char const *o, long r, int u, char const *const *a, int c, char *t, unsigned long s)
 { (void)p; return port_tag_profiles_share_manifest(f, id, o, r, u, a, c, t, s); }
+static int port_tag_profiles_manifest_verify(char const *m, unsigned long l) { (void)m; (void)l; return 0; }
 static long port_tag_profiles_share_delta_build(char const *f, long const *t, long c, char const *a)
 { (void)f; (void)a; delta_calls++; raw_delta_calls++; last_delta_count = c; if (c > 0 && c <= 256) memcpy(last_delta_tags, t, (size_t)c * sizeof(long)); return mock_delta_built; }
 static long port_tag_profiles_share_delta_build_packed(char const *f, long const *t, long c, char const *a)

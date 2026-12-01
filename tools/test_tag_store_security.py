@@ -250,6 +250,11 @@ def store_exe(tmp_path_factory):
     driver.write_text(DRIVER_C)
     exe = work / ("store_test.exe" if sys.platform == "win32" else "store_test")
     flags = ["--target=i686-pc-windows-msvc", "-fuse-ld=lld", "-D_CRT_SECURE_NO_WARNINGS"] if sys.platform == "win32" else []
+    zstd_obj = work / "port_zstd.o"
+    zres = subprocess.run([clang, *(flags if sys.platform == "win32" else []), "-std=gnu11", "-w",
+                           "-c", str(ROOT / "port/linux/src/port_zstd.c"), "-o", str(zstd_obj)],
+                          capture_output=True, text=True)
+    assert zres.returncode == 0, zres.stderr
     cmd = [
         clang, *flags,
         "-DZ_PREFIX", "-Dz_errmsg=z_port_errmsg",
@@ -259,6 +264,7 @@ def store_exe(tmp_path_factory):
         "-I", str(ROOT / "port/third_party/zlib"),
         str(driver),
         str(ROOT / "port/linux/src/port_tag_store.c"),
+        str(zstd_obj),
         *[str(ZLIB_DIR / f) for f in ZLIB_FILES],
         "-o", str(exe),
     ]

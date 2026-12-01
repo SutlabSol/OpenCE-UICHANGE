@@ -322,6 +322,7 @@ def native_driver(tmp_path_factory):
     common_inc = [
         f"-I{HOST}", f"-I{SRC}", f"-I{GAME}", f"-I{MONOCYPHER}", f"-I{ZLIB}",
         "-DHOST_FILE_SHARE_NATIVE=1",
+        "-DHOST_FILE_SHARE_ZSTD=1",
         f"-DHOST_FILE_SHARE_PORT={port}",
         *ZLIB_DEFINES,
     ]
@@ -334,6 +335,7 @@ def native_driver(tmp_path_factory):
             driver_c,
             HOST / "host_file_share.c",
             HOST / "host_file_share_crypto.c",
+            SRC / "port_zstd.c",
             GAME / "mcc_sha256.c",
             MONOCYPHER / "monocypher.c",
             WIN_SRC / "win32_posix.c",
@@ -345,7 +347,8 @@ def native_driver(tmp_path_factory):
     else:
         cmd = [clang, "-m32", "-O2", "-std=gnu11", "-w", "-D_GNU_SOURCE", *common_inc,
                str(driver_c), str(HOST / "host_file_share.c"), str(HOST / "host_file_share_crypto.c"),
-               str(GAME / "mcc_sha256.c"), str(MONOCYPHER / "monocypher.c"), str(SRC / "posix_net.c"),
+               str(SRC / "port_zstd.c"), str(GAME / "mcc_sha256.c"), str(MONOCYPHER / "monocypher.c"),
+               str(SRC / "posix_net.c"),
                *(str(ZLIB / z) for z in ZLIB_SOURCES), "-lpthread", "-o", str(exe)]
 
     res = subprocess.run(cmd, capture_output=True, text=True)

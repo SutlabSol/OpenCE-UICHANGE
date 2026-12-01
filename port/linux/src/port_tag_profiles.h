@@ -267,6 +267,7 @@ long port_tag_profiles_share_manifest(const char *share_folder, const char *id, 
 long port_tag_profiles_share_manifest_from(long profile, const char *share_folder, const char *id, const char *owner,
 	long revision, int unreliable, const char *const *authors, int author_count, char *text,
 	unsigned long text_size);
+int port_tag_profiles_manifest_verify(const char *raw_manifest, unsigned long raw_len);
 long port_tag_profiles_share_delta_build(const char *share_folder, const long *tags, long count, const char *archive);
 long port_tag_profiles_share_delta_build_packed(const char *share_folder, const long *tags, long count,
 	const char *archive);

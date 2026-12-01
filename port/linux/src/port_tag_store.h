@@ -59,6 +59,12 @@ pack bytes without decompression or recompression. Returns 1 on success. */
 int port_tag_store_export_subset(const char *from_folder, const char *to_folder,
 	const char *const *files, long file_count);
 
+/* Export subset with optional legacy compatibility: when legacy_zlib_only is
+nonzero, any STORED_ZSTD region or tag block is transcoded to STORED_DEFLATED
+(or STORED_RAW) for peers without Zstd tag store support. Returns 1 on success. */
+int port_tag_store_export_subset_compat(const char *from_folder, const char *to_folder,
+	const char *const *files, long file_count, int legacy_zlib_only);
+
 /* Merge verified `src_files` (.tagref filenames in `delta_folder`) and any
 regions not already in `target_folder` into `target_folder`, writing each
 tag file to `dst_files[i]` (or `src_files[i]` when `dst_files` is NULL). Every

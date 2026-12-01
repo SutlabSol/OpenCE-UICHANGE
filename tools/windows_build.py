@@ -538,6 +538,8 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
                 add_object(source, f"{win32_cflags} {mbedtls_include}")
             elif source.name in ("updater.c", "server_mode.c"):
                 add_object(source, f"{platform_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
+            elif source.name == "port_zstd.c":
+                add_object(source, f"{platform_cflags} -w")
             elif has_forge and source.name == "p2p_lobby.c":
                 add_object(source, f"{platform_cflags} -include {forge_net_override}")
             else:
@@ -583,6 +585,7 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
         host_fs_cflags = " ".join([
             win32_cflags,
             "-DHOST_FILE_SHARE_NATIVE=1",
+            "-DHOST_FILE_SHARE_ZSTD=1",
             f"-I{ANDROID_HOST_DIR}",
             f"-I{MONOCYPHER_DIR}",
             f"-I{ZLIB_DIR}",

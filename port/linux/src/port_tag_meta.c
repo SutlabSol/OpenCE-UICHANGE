@@ -11,6 +11,8 @@ A Tag Injector profile's identity, beside its profile.toml
 #include "port_tag_profiles.h"
 #include "posix.h"
 #include "tomlc17.h"
+#include "monocypher.h"
+#include "monocypher-ed25519.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,6 +253,12 @@ static int meta_read(struct port_tag_meta *meta, const char *folder_path)
 		meta->revision = 1;
 	meta->created = (unsigned long)meta_integer(result.toptab, "created", 0);
 	meta->modified = (unsigned long)meta_integer(result.toptab, "modified", 0);
+	{
+		const char *pk = meta_text(result.toptab, "owner_pubkey");
+		const char *ms = meta_text(result.toptab, "manifest_sig");
+		meta_copy(meta->owner_pubkey, sizeof(meta->owner_pubkey), pk && meta_digits(pk, 64) ? pk : "");
+		meta_copy(meta->manifest_sig, sizeof(meta->manifest_sig), ms && meta_digits(ms, 128) ? ms : "");
+	}
 	value = toml_get(result.toptab, "authors");
 	for (index = 0; value.type == TOML_ARRAY && index < value.u.arr.size; index++)
 	{
@@ -373,6 +381,10 @@ int port_tag_meta_write(const struct port_tag_meta *meta, const char *folder_pat
 	written = written && meta_append_number(&text, &length, &capacity, "revision", (unsigned long)meta->revision) &&
 		meta_append_number(&text, &length, &capacity, "created", meta->created) &&
 		meta_append_number(&text, &length, &capacity, "modified", meta->modified);
+	if (written && meta->owner_pubkey[0])
+		written = meta_append_pair(&text, &length, &capacity, "owner_pubkey", meta->owner_pubkey);
+	if (written && meta->manifest_sig[0])
+		written = meta_append_pair(&text, &length, &capacity, "manifest_sig", meta->manifest_sig);
 	for (index = 0; written && index < meta->tag_count; index++)
 	{
 		const struct port_tag_meta_tag *tag = &meta->tags[index];
@@ -620,4 +632,202 @@ int port_tag_meta_split(struct port_tag_meta *meta, const char *folder_path)
 	platform_log("tag injector: the profile %s was copied with %s's identity: it is given its own (%s)",
 		meta->folder, original, meta->id);
 	return port_tag_meta_write(meta, folder_path);
+}
+
+#define MANIFEST_SIG_CONTEXT "opence-tag-manifest v1\n"
+#define OWNER_KEY_FILE "owner_key.bin"
+#define KNOWN_OWNERS_FILE "known_owners.toml"
+
+void port_tag_meta_hex_encode(const unsigned char *bytes, size_t count, char *hex_out)
+{
+	static const char hex[] = "0123456789abcdef";
+	size_t i;
+
+	for (i = 0; i < count; i++)
+	{
+		hex_out[i * 2] = hex[bytes[i] >> 4];
+		hex_out[i * 2 + 1] = hex[bytes[i] & 15];
+	}
+	hex_out[count * 2] = 0;
+}
+
+int port_tag_meta_hex_decode(const char *hex, unsigned char *bytes_out, size_t count)
+{
+	size_t i;
+
+	if (!hex || !meta_digits(hex, count * 2))
+		return 0;
+	for (i = 0; i < count; i++)
+	{
+		unsigned int hi = hex[i * 2] >= 'a' ? (unsigned int)(hex[i * 2] - 'a' + 10) : (unsigned int)(hex[i * 2] - '0');
+		unsigned int lo = hex[i * 2 + 1] >= 'a' ? (unsigned int)(hex[i * 2 + 1] - 'a' + 10) : (unsigned int)(hex[i * 2 + 1] - '0');
+		bytes_out[i] = (unsigned char)((hi << 4) | lo);
+	}
+	return 1;
+}
+
+int port_tag_meta_load_or_create_key(const char *profiles_root, unsigned char secret_key[64],
+	unsigned char public_key[32])
+{
+	char path[META_PATH_LENGTH];
+	size_t size = 0;
+	char *raw;
+	unsigned char seed[32];
+
+	if (!profiles_root || !profiles_root[0])
+		return 0;
+	snprintf(path, sizeof(path), "%s/%s", profiles_root, OWNER_KEY_FILE);
+	raw = config_file_read(path, &size);
+	if (raw && size == 32)
+	{
+		memcpy(seed, raw, 32);
+		crypto_wipe(raw, size);
+		free(raw);
+		crypto_ed25519_key_pair(secret_key, public_key, seed);
+		return 1;
+	}
+	if (raw)
+	{
+		crypto_wipe(raw, size);
+		free(raw);
+	}
+	posix_random_bytes(seed, 32);
+	if (!port_tag_profiles_file_write(path, seed, 32))
+	{
+		crypto_wipe(seed, sizeof(seed));
+		return 0;
+	}
+	crypto_ed25519_key_pair(secret_key, public_key, seed);
+	return 1;
+}
+
+int port_tag_meta_sign_manifest_bytes(const unsigned char secret_key[64], const char *payload, size_t payload_len,
+	char sig_hex_out[129])
+{
+	size_t ctx_len = sizeof(MANIFEST_SIG_CONTEXT) - 1;
+	unsigned char *msg;
+	unsigned char sig[64];
+
+	if (!payload || !sig_hex_out || payload_len > META_MAXIMUM_SIZE)
+		return 0;
+	msg = malloc(ctx_len + payload_len);
+	if (!msg)
+		return 0;
+	memcpy(msg, MANIFEST_SIG_CONTEXT, ctx_len);
+	memcpy(msg + ctx_len, payload, payload_len);
+	crypto_ed25519_sign(sig, secret_key, msg, ctx_len + payload_len);
+	free(msg);
+	port_tag_meta_hex_encode(sig, sizeof(sig), sig_hex_out);
+	return 1;
+}
+
+int port_tag_meta_verify_manifest_bytes(const char *pubkey_hex, const char *sig_hex, const char *payload,
+	size_t payload_len)
+{
+	unsigned char pubkey[32];
+	unsigned char sig[64];
+	size_t ctx_len = sizeof(MANIFEST_SIG_CONTEXT) - 1;
+	unsigned char *msg;
+	int rc;
+
+	if (!payload || payload_len > META_MAXIMUM_SIZE ||
+		!port_tag_meta_hex_decode(pubkey_hex, pubkey, sizeof(pubkey)) ||
+		!port_tag_meta_hex_decode(sig_hex, sig, sizeof(sig)))
+		return 0;
+	msg = malloc(ctx_len + payload_len);
+	if (!msg)
+		return 0;
+	memcpy(msg, MANIFEST_SIG_CONTEXT, ctx_len);
+	memcpy(msg + ctx_len, payload, payload_len);
+	rc = crypto_ed25519_check(sig, pubkey, msg, ctx_len + payload_len);
+	free(msg);
+	return rc == 0 ? 1 : 0;
+}
+
+static int tofu_key_valid(const char *key)
+{
+	size_t i;
+
+	if (!key || !key[0] || strlen(key) > 64)
+		return 0;
+	for (i = 0; key[i]; i++)
+	{
+		unsigned char c = (unsigned char)key[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+			return 0;
+	}
+	return 1;
+}
+
+int port_tag_meta_tofu_check_and_pin(const char *profiles_root, const char *pin_key, const char *pubkey_hex,
+	int has_valid_sig)
+{
+	char path[META_PATH_LENGTH];
+	char *text = NULL;
+	size_t size = 0;
+	int pinned = 0;
+	char pinned_pub[65];
+
+	pinned_pub[0] = 0;
+	if (!profiles_root || !profiles_root[0] || !tofu_key_valid(pin_key))
+		return (pubkey_hex && pubkey_hex[0]) || has_valid_sig ? -1 : 0;
+	snprintf(path, sizeof(path), "%s/%s", profiles_root, KNOWN_OWNERS_FILE);
+	text = config_file_read(path, &size);
+	if (text && size <= META_MAXIMUM_SIZE)
+	{
+		toml_result_t parsed = toml_parse(text, (int)size);
+		if (parsed.ok)
+		{
+			const char *existing = meta_text(parsed.toptab, pin_key);
+			if (existing && meta_digits(existing, 64))
+			{
+				pinned = 1;
+				meta_copy(pinned_pub, sizeof(pinned_pub), existing);
+			}
+		}
+		toml_free(parsed);
+	}
+	if (pinned)
+	{
+		free(text);
+		if (!has_valid_sig || !pubkey_hex || strcmp(pinned_pub, pubkey_hex) != 0)
+			return -1;
+		return 1;
+	}
+	if (!pubkey_hex || !pubkey_hex[0])
+	{
+		free(text);
+		return has_valid_sig ? -1 : 0;
+	}
+	if (!has_valid_sig || !meta_digits(pubkey_hex, 64))
+	{
+		free(text);
+		return -1;
+	}
+	{
+		size_t length = text ? size : 0;
+		size_t capacity = length + 256;
+		char *buf = malloc(capacity);
+
+		if (!buf)
+		{
+			free(text);
+			return -1;
+		}
+		if (text && length)
+			memcpy(buf, text, length);
+		buf[length] = 0;
+		free(text);
+		if (length > 0 && buf[length - 1] != '\n')
+			buf[length++] = '\n';
+		buf[length] = 0;
+		if (!meta_append_pair(&buf, &length, &capacity, pin_key, pubkey_hex) ||
+			!port_tag_profiles_file_write(path, buf, (unsigned long)length))
+		{
+			free(buf);
+			return -1;
+		}
+		free(buf);
+	}
+	return 1;
 }

@@ -700,6 +700,8 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
                 add_object(source, posix_cflags, posix=True)
             elif source.name in ("updater.c", "server_mode.c"):
                 add_object(source, f"{platform_cflags} {updater_defines(getattr(sln, 'port_release', False))}")
+            elif source.name == "port_zstd.c":
+                add_object(source, f"{platform_cflags} -w")
             else:
                 add_object(source, f"{platform_cflags} {forge_source_flags(source)}")
         for source in embedded_assets:
@@ -740,6 +742,7 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
         host_fs_cflags = " ".join([
             posix_cflags,
             "-DHOST_FILE_SHARE_NATIVE=1",
+            "-DHOST_FILE_SHARE_ZSTD=1",
             f"-I{android_host_dir}",
             f"-I{MONOCYPHER_DIR}",
             f"-I{ZLIB_DIR}",

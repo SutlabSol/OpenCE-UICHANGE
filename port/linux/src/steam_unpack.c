@@ -14,6 +14,7 @@ The packings of Steam's depot chunks (steam_depot.h's steam_unpack_chunk):
 */
 
 #include "steam_depot.h"
+#include "port_zstd.h"
 #include "zlib_prefixed.h"
 
 #include <stdlib.h>
@@ -48,39 +49,11 @@ static int unpack_lzma(unsigned char const *props, unsigned char const *data, si
 	return result == SZ_OK && out_size == size;
 }
 
-/* ---------- Zstandard */
-
-#define DEBUGLEVEL 0
-#define MEM_MODULE
-#undef XXH_NAMESPACE
-#define XXH_NAMESPACE ZSTD_
-#undef XXH_PRIVATE_API
-#define XXH_PRIVATE_API
-#undef XXH_INLINE_ALL
-#define XXH_INLINE_ALL
-#define ZSTD_LEGACY_SUPPORT 0
-#define ZSTD_STRIP_ERROR_STRINGS
-#define ZSTD_TRACE 0
-#define ZSTD_DISABLE_ASM 1
-#define ZSTD_DEPS_NEED_MALLOC
-/* (no SIMD headers: the guests have none of the compilers' own) */
-#define ZSTD_NO_INTRINSICS
-#include "../../third_party/zstd/lib/common/zstd_deps.h"
-#include "../../third_party/zstd/lib/common/debug.c"
-#include "../../third_party/zstd/lib/common/entropy_common.c"
-#include "../../third_party/zstd/lib/common/error_private.c"
-#include "../../third_party/zstd/lib/common/fse_decompress.c"
-#include "../../third_party/zstd/lib/common/zstd_common.c"
-#include "../../third_party/zstd/lib/decompress/huf_decompress.c"
-#include "../../third_party/zstd/lib/decompress/zstd_ddict.c"
-#include "../../third_party/zstd/lib/decompress/zstd_decompress.c"
-#include "../../third_party/zstd/lib/decompress/zstd_decompress_block.c"
+/* ---------- Zstandard (port_zstd.c) */
 
 static int unpack_zstd(unsigned char const *data, size_t data_size, unsigned char *out, size_t size)
 {
-	size_t result = ZSTD_decompress(out, size, data, data_size);
-
-	return !ZSTD_isError(result) && result == size;
+	return port_zstd_decompress_exact(out, size, data, data_size);
 }
 
 /* ---------- zip */

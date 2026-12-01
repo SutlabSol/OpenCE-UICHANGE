@@ -60,6 +60,23 @@ against the signed list's BLAKE2b) */
 #define MAPS_HOST "halomaps.fractumseraph.net"
 #define MAPS_PATH "/maps/"
 #define USER_AGENT "OpenCE (Halo; Custom Edition map downloads)"
+#define MAP_ARCHIVE_PARALLEL_THRESHOLD (2ULL * 1024ULL * 1024ULL)
+#define MAP_ARCHIVE_RANGE_WORKERS 4
+#define MAP_ARCHIVE_STRIPE_BYTES (1024ULL * 1024ULL)
+#define MAP_ARCHIVE_PROBE_BYTES (64ULL * 1024ULL)
+
+static char archive_endpoint_host[128] = MAPS_HOST;
+static int archive_endpoint_port = 80;
+static char archive_endpoint_path[128] = MAPS_PATH;
+
+void map_archive_set_endpoint(char const *host, int port, char const *path_prefix)
+{
+	snprintf(archive_endpoint_host, sizeof(archive_endpoint_host), "%s",
+		host && host[0] ? host : MAPS_HOST);
+	archive_endpoint_port = (port > 0 && port <= 65535) ? port : 80;
+	snprintf(archive_endpoint_path, sizeof(archive_endpoint_path), "%s",
+		path_prefix && path_prefix[0] ? path_prefix : MAPS_PATH);
+}
 
 /* the keys the list may be signed by: his fork's release key and its
 recovery key (his port/linux/src/map_index_key.h) */
@@ -1110,11 +1127,26 @@ static int download_progress(int joining, unsigned long long written)
 	return stop;
 }
 
-/* (thread) the archive asked for the map's bytes from offset on (a Range
-when not 0, the download going on after a cut): 1 with the socket and the
-first of the body in buffer (have bytes), else 0 and why */
-static int download_open(struct map const *map, unsigned long long offset, int *socket_out, char *buffer, size_t block,
-	size_t *have_out, char *error, int error_size)
+static uint32_t read_u32_le(uint8_t const *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int seek_u64(FILE *f, unsigned long long offset)
+{
+#ifdef _WIN32
+	return _fseeki64(f, (long long)offset, SEEK_SET) == 0;
+#else
+	return fseeko(f, (off_t)offset, SEEK_SET) == 0;
+#endif
+}
+
+/* (thread) asks the configured HTTP server for map bytes from range_start
+(either open-ended when closed_end==0 and range_start>0, or closed bytes=start-end
+when have_range && closed_end >= range_start). */
+static int download_open_range(struct map const *map, int have_range, unsigned long long range_start,
+	unsigned long long closed_end, int *socket_out, int *status_out, long long *content_length_out,
+	char *buffer, size_t block, size_t *have_out, char *error, int error_size)
 {
 	char request[1024];
 	char const *at;
@@ -1125,7 +1157,11 @@ static int download_open(struct map const *map, unsigned long long offset, int *
 
 	*socket_out = -1;
 	*have_out = 0;
-	used = (size_t)snprintf(request, sizeof(request), "GET " MAPS_PATH);
+	if (status_out)
+		*status_out = 0;
+	if (content_length_out)
+		*content_length_out = -1;
+	used = (size_t)snprintf(request, sizeof(request), "GET %s", archive_endpoint_path);
 	for (at = map->name; *at && used + 4 < sizeof(request); at++)
 	{
 		unsigned char c = (unsigned char)*at;
@@ -1136,15 +1172,18 @@ static int download_open(struct map const *map, unsigned long long offset, int *
 		else
 			used += (size_t)snprintf(request + used, sizeof(request) - used, "%%%02X", c);
 	}
-	used += (size_t)snprintf(request + used, sizeof(request) - used, " HTTP/1.1\r\nHost: " MAPS_HOST "\r\nUser-Agent: "
-		USER_AGENT "\r\nAccept: */*\r\n");
-	if (offset)
-		used += (size_t)snprintf(request + used, sizeof(request) - used, "Range: bytes=%llu-\r\n", offset);
+	used += (size_t)snprintf(request + used, sizeof(request) - used, " HTTP/1.1\r\nHost: %s\r\nUser-Agent: "
+		USER_AGENT "\r\nAccept: */*\r\n", archive_endpoint_host);
+	if (have_range && closed_end >= range_start)
+		used += (size_t)snprintf(request + used, sizeof(request) - used, "Range: bytes=%llu-%llu\r\n",
+			range_start, closed_end);
+	else if (have_range || range_start > 0)
+		used += (size_t)snprintf(request + used, sizeof(request) - used, "Range: bytes=%llu-\r\n", range_start);
 	snprintf(request + used, sizeof(request) - used, "Connection: close\r\n\r\n");
-	socket = steam_tcp_connect(MAPS_HOST, 80, 10000);
+	socket = steam_tcp_connect(archive_endpoint_host, archive_endpoint_port, 10000);
 	if (socket < 0)
 	{
-		snprintf(error, (size_t)error_size, "the archive (" MAPS_HOST ") could not be reached");
+		snprintf(error, (size_t)error_size, "the archive (%s) could not be reached", archive_endpoint_host);
 		return 0;
 	}
 	if (!send_all(socket, request, strlen(request)))
@@ -1183,17 +1222,10 @@ static int download_open(struct map const *map, unsigned long long offset, int *
 		if (i == sizeof(name) - 1)
 			length = strtoll(at + i, NULL, 10);
 	}
-	if (status != (offset ? 206 : 200))
-	{
-		snprintf(error, (size_t)error_size, status == 404 ? "the archive does not have it" :
-			offset && status == 200 ? "the archive could not go on with the download" : "the archive answered %d", status);
-		goto fail;
-	}
-	if (length >= 0 && (unsigned long long)length != map->size - offset)
-	{
-		snprintf(error, (size_t)error_size, "the archive's file is not the list's size");
-		goto fail;
-	}
+	if (status_out)
+		*status_out = status;
+	if (content_length_out)
+		*content_length_out = length;
 	have -= (size_t)(end + 4 - buffer);
 	memmove(buffer, end + 4, have);
 	*socket_out = socket;
@@ -1202,6 +1234,345 @@ static int download_open(struct map const *map, unsigned long long offset, int *
 fail:
 	posix_socket_close(socket);
 	return 0;
+}
+
+static int download_open(struct map const *map, unsigned long long offset, int *socket_out, char *buffer, size_t block,
+	size_t *have_out, char *error, int error_size)
+{
+	int status = 0;
+	long long length = -1;
+
+	if (!download_open_range(map, offset != 0, offset, 0, socket_out, &status, &length, buffer, block,
+		have_out, error, error_size))
+		return 0;
+	if (status != (offset ? 206 : 200))
+	{
+		snprintf(error, (size_t)error_size, status == 404 ? "the archive does not have it" :
+			offset && status == 200 ? "the archive could not go on with the download" : "the archive answered %d", status);
+		posix_socket_close(*socket_out);
+		*socket_out = -1;
+		return 0;
+	}
+	if (length >= 0 && (unsigned long long)length != map->size - offset)
+	{
+		snprintf(error, (size_t)error_size, "the archive's file is not the list's size");
+		posix_socket_close(*socket_out);
+		*socket_out = -1;
+		return 0;
+	}
+	return 1;
+}
+
+static int verify_part_blake2b(char const *part_path, unsigned long long expected_size, uint8_t const expected[32],
+	char *error, int error_size)
+{
+	enum { VERIFY_BLOCK = 64 * 1024 };
+	FILE *f;
+	uint8_t *buf;
+	crypto_blake2b_ctx ctx;
+	uint8_t digest[32];
+	unsigned long long total = 0;
+
+	f = fopen(part_path, "rb");
+	if (!f)
+	{
+		snprintf(error, (size_t)error_size, "custom_maps could not be read for check");
+		return 0;
+	}
+	buf = (uint8_t *)malloc(VERIFY_BLOCK);
+	if (!buf)
+	{
+		fclose(f);
+		snprintf(error, (size_t)error_size, "out of memory");
+		return 0;
+	}
+	crypto_blake2b_init(&ctx, 32);
+	while (total < expected_size)
+	{
+		size_t want = expected_size - total > VERIFY_BLOCK ? VERIFY_BLOCK : (size_t)(expected_size - total);
+		size_t got = fread(buf, 1, want, f);
+		if (got != want)
+		{
+			free(buf);
+			fclose(f);
+			snprintf(error, (size_t)error_size, "the downloaded file was shorter than expected");
+			return 0;
+		}
+		crypto_blake2b_update(&ctx, buf, got);
+		total += got;
+	}
+	free(buf);
+	fclose(f);
+	crypto_blake2b_final(&ctx, digest);
+	if (crypto_verify32(digest, expected) != 0)
+	{
+		snprintf(error, (size_t)error_size, "the file is not the list's (its BLAKE2b differs)");
+		return 0;
+	}
+	return 1;
+}
+
+struct parallel_download_shared
+{
+	struct map const *map;
+	FILE *file;
+	int joining;
+	unsigned long long next_offset;
+	unsigned long long bytes_done;
+	int failed;
+	char error[200];
+	pthread_mutex_t work_lock;
+	pthread_mutex_t file_lock;
+};
+
+static void *parallel_worker_main(void *arg)
+{
+	enum { BLOCK = 64 * 1024, RETRIES = 4 };
+	struct parallel_download_shared *shared = (struct parallel_download_shared *)arg;
+	char *buffer = (char *)malloc(BLOCK + 1);
+
+	if (!buffer)
+	{
+		pthread_mutex_lock(&shared->work_lock);
+		if (!shared->failed)
+		{
+			shared->failed = 1;
+			snprintf(shared->error, sizeof(shared->error), "out of memory");
+		}
+		pthread_mutex_unlock(&shared->work_lock);
+		return NULL;
+	}
+	for (;;)
+	{
+		unsigned long long start, end_inc, want, got_total = 0;
+		int attempt, stripe_ok = 0;
+
+		pthread_mutex_lock(&shared->work_lock);
+		if (shared->failed || shared->next_offset >= shared->map->size)
+		{
+			pthread_mutex_unlock(&shared->work_lock);
+			break;
+		}
+		start = shared->next_offset;
+		want = shared->map->size - start;
+		if (want > MAP_ARCHIVE_STRIPE_BYTES)
+			want = MAP_ARCHIVE_STRIPE_BYTES;
+		shared->next_offset = start + want;
+		pthread_mutex_unlock(&shared->work_lock);
+		end_inc = start + want - 1;
+
+		for (attempt = 0; attempt < RETRIES && !stripe_ok; attempt++)
+		{
+			int sock = -1, status = 0;
+			long long clen = -1;
+			size_t have = 0;
+			char err[160] = "";
+
+			if (!download_open_range(shared->map, 1, start, end_inc, &sock, &status, &clen,
+				buffer, BLOCK, &have, err, sizeof(err)))
+				continue;
+			if (status != 206 || (clen >= 0 && (unsigned long long)clen != want))
+			{
+				posix_socket_close(sock);
+				snprintf(err, sizeof(err), "the archive answered %d for range", status);
+				break;
+			}
+			got_total = 0;
+			for (;;)
+			{
+				if (have)
+				{
+					if (got_total + have > want)
+						break;
+					pthread_mutex_lock(&shared->file_lock);
+					if (!seek_u64(shared->file, start + got_total) ||
+						fwrite(buffer, 1, have, shared->file) != have)
+					{
+						pthread_mutex_unlock(&shared->file_lock);
+						break;
+					}
+					pthread_mutex_unlock(&shared->file_lock);
+					got_total += have;
+					pthread_mutex_lock(&shared->work_lock);
+					shared->bytes_done += have;
+					pthread_mutex_unlock(&shared->work_lock);
+					have = 0;
+				}
+				if (download_progress(shared->joining, shared->bytes_done))
+				{
+					snprintf(err, sizeof(err), "cancelled");
+					posix_socket_close(sock);
+					goto abort_worker;
+				}
+				if (got_total == want)
+				{
+					stripe_ok = 1;
+					break;
+				}
+				{
+					size_t rem = (size_t)(want - got_total);
+					int r = receive(sock, buffer, rem > BLOCK ? BLOCK : rem);
+					if (r <= 0)
+						break;
+					have = (size_t)r;
+				}
+			}
+			posix_socket_close(sock);
+		}
+		if (!stripe_ok)
+		{
+abort_worker:
+			pthread_mutex_lock(&shared->work_lock);
+			if (!shared->failed)
+			{
+				shared->failed = 1;
+				snprintf(shared->error, sizeof(shared->error), "parallel range fetch failed");
+			}
+			pthread_mutex_unlock(&shared->work_lock);
+			break;
+		}
+		if (download_progress(shared->joining, shared->bytes_done))
+		{
+			pthread_mutex_lock(&shared->work_lock);
+			if (!shared->failed)
+			{
+				shared->failed = 1;
+				snprintf(shared->error, sizeof(shared->error), "cancelled");
+			}
+			pthread_mutex_unlock(&shared->work_lock);
+			break;
+		}
+	}
+	free(buffer);
+	return NULL;
+}
+
+static int download_parallel(struct map const *map, char const *path, char const *part, char const *custom_maps,
+	char const *file_name, int joining, char *error, int error_size)
+{
+	enum { BLOCK = 64 * 1024 };
+	char *buffer = (char *)malloc(BLOCK + 1);
+	int sock = -1, status = 0;
+	long long clen = -1;
+	size_t have = 0;
+	unsigned long long written = 0;
+	FILE *file = NULL;
+	pthread_t threads[MAP_ARCHIVE_RANGE_WORKERS];
+	struct parallel_download_shared shared;
+	int i, spawned = 0, good = 0;
+
+	if (!buffer)
+		return -1;
+	if (!download_open_range(map, 1, 0, MAP_ARCHIVE_PROBE_BYTES - 1, &sock, &status, &clen,
+		buffer, BLOCK, &have, error, error_size))
+	{
+		free(buffer);
+		return -1;
+	}
+	if (status != 206 || (clen >= 0 && (unsigned long long)clen != MAP_ARCHIVE_PROBE_BYTES))
+	{
+		posix_socket_close(sock);
+		free(buffer);
+		/* -1 triggers graceful single-stream fallback */
+		return -1;
+	}
+	file = fopen(part, "wb");
+	if (!file)
+	{
+		posix_socket_close(sock);
+		free(buffer);
+		snprintf(error, (size_t)error_size, "custom_maps could not be written to");
+		return 0;
+	}
+	for (;;)
+	{
+		if (have)
+		{
+			if (written + have > MAP_ARCHIVE_PROBE_BYTES || fwrite(buffer, 1, have, file) != have)
+			{
+				posix_socket_close(sock);
+				fclose(file);
+				remove(part);
+				free(buffer);
+				snprintf(error, (size_t)error_size, "custom_maps write failed");
+				return 0;
+			}
+			written += have;
+			have = 0;
+		}
+		if (written == MAP_ARCHIVE_PROBE_BYTES)
+			break;
+		{
+			size_t rem = (size_t)(MAP_ARCHIVE_PROBE_BYTES - written);
+			int r = receive(sock, buffer, rem > BLOCK ? BLOCK : rem);
+			if (r <= 0)
+			{
+				posix_socket_close(sock);
+				fclose(file);
+				remove(part);
+				free(buffer);
+				return -1;
+			}
+			have = (size_t)r;
+		}
+	}
+	posix_socket_close(sock);
+	free(buffer);
+
+	memset(&shared, 0, sizeof(shared));
+	shared.map = map;
+	shared.file = file;
+	shared.joining = joining;
+	shared.next_offset = MAP_ARCHIVE_PROBE_BYTES;
+	shared.bytes_done = MAP_ARCHIVE_PROBE_BYTES;
+	pthread_mutex_init(&shared.work_lock, NULL);
+	pthread_mutex_init(&shared.file_lock, NULL);
+	download_progress(joining, shared.bytes_done);
+
+	for (i = 0; i < MAP_ARCHIVE_RANGE_WORKERS; i++)
+	{
+		if (pthread_create(&threads[i], NULL, parallel_worker_main, &shared) == 0)
+			spawned++;
+		else
+			break;
+	}
+	if (!spawned)
+		parallel_worker_main(&shared);
+	for (i = 0; i < spawned; i++)
+		pthread_join(threads[i], NULL);
+	pthread_mutex_destroy(&shared.file_lock);
+	pthread_mutex_destroy(&shared.work_lock);
+
+	if (fclose(file) != 0 || shared.failed)
+	{
+		snprintf(error, (size_t)error_size, "%s", shared.error[0] ? shared.error : "custom_maps write failed");
+		remove(part);
+		return 0;
+	}
+	if (!verify_part_blake2b(part, map->size, map->blake2b, error, error_size))
+	{
+		remove(part);
+		return 0;
+	}
+	{
+		FILE *there = fopen(path, "rb");
+		if (there)
+		{
+			fclose(there);
+			remove(part);
+			snprintf(error, (size_t)error_size, "a file named %s is in custom_maps", file_name);
+			return 0;
+		}
+	}
+	if (rename(part, path) != 0)
+	{
+		remove(part);
+		snprintf(error, (size_t)error_size, "the map could not be put in custom_maps");
+		return 0;
+	}
+	downloaded_mark(custom_maps, file_name);
+	good = 1;
+	return good;
 }
 
 /* (thread) the map downloaded into custom_maps/<file_name>: 1, else 0 and
@@ -1237,6 +1608,15 @@ static int download(struct map const *map, char const *custom_maps, char const *
 			snprintf(error, (size_t)error_size, "a file named %s is in custom_maps", file_name);
 			free(buffer);
 			return 0;
+		}
+	}
+	if (map->size >= MAP_ARCHIVE_PARALLEL_THRESHOLD)
+	{
+		int par = download_parallel(map, path, part, custom_maps, file_name, joining, error, error_size);
+		if (par >= 0)
+		{
+			free(buffer);
+			return par;
 		}
 	}
 	if (!download_open(map, 0, &socket, buffer, BLOCK, &have, error, error_size))
@@ -2540,4 +2920,228 @@ void map_archive_search(char const *text)
 	shown_build();
 	rows_moved(archive.shown_count ? FILTER_ROWS : 0);
 	pthread_mutex_unlock(&archive_lock);
+}
+
+int map_archive_download_direct(char const *map_name, unsigned long long expected_size,
+	uint8_t const expected_blake2b[32], char const *custom_maps_dir, char const *file_name,
+	char *error, int error_size)
+{
+	struct map map;
+
+	if (!map_name || !custom_maps_dir || !file_name || !expected_blake2b || !expected_size)
+	{
+		if (error && error_size > 0)
+			snprintf(error, (size_t)error_size, "invalid download arguments");
+		return 0;
+	}
+	memset(&map, 0, sizeof(map));
+	snprintf(map.name, sizeof(map.name), "%s", map_name);
+	map.size = expected_size;
+	memcpy(map.blake2b, expected_blake2b, 32);
+	return download(&map, custom_maps_dir, file_name, 0, error, error_size);
+}
+
+static int fetch_exact_range(struct map const *map, unsigned long long start, unsigned long long size,
+	uint8_t *out, char *error, int error_size)
+{
+	enum { BLOCK = 64 * 1024 };
+	char *buffer = (char *)malloc(BLOCK + 1);
+	int sock = -1, status = 0;
+	long long clen = -1;
+	size_t have = 0;
+	unsigned long long got_total = 0;
+
+	if (!buffer)
+	{
+		snprintf(error, (size_t)error_size, "out of memory");
+		return 0;
+	}
+	if (!size || !download_open_range(map, 1, start, start + size - 1, &sock, &status, &clen,
+		buffer, BLOCK, &have, error, error_size))
+	{
+		free(buffer);
+		return 0;
+	}
+	if (status != 206 || (clen >= 0 && (unsigned long long)clen != size))
+	{
+		posix_socket_close(sock);
+		free(buffer);
+		snprintf(error, (size_t)error_size, status == 200 ? "range unsupported" : "archive answered %d", status);
+		return 0;
+	}
+	for (;;)
+	{
+		if (have)
+		{
+			if (got_total + have > size)
+			{
+				posix_socket_close(sock);
+				free(buffer);
+				snprintf(error, (size_t)error_size, "range response overflow");
+				return 0;
+			}
+			memcpy(out + got_total, buffer, have);
+			got_total += have;
+			have = 0;
+		}
+		if (got_total == size)
+			break;
+		{
+			size_t rem = (size_t)(size - got_total);
+			int r = receive(sock, buffer, rem > BLOCK ? BLOCK : rem);
+			if (r <= 0)
+			{
+				posix_socket_close(sock);
+				free(buffer);
+				snprintf(error, (size_t)error_size, "range closed early");
+				return 0;
+			}
+			have = (size_t)r;
+		}
+	}
+	posix_socket_close(sock);
+	free(buffer);
+	return 1;
+}
+
+static int path_equal_ci(char const *a, char const *b)
+{
+	while (*a && *b)
+	{
+		if (lower((unsigned char)*a) != lower((unsigned char)*b))
+			return 0;
+		a++;
+		b++;
+	}
+	return *a == 0 && *b == 0;
+}
+
+int map_archive_fetch_sparse_ce(char const *map_name, unsigned long long expected_size,
+	char const *const *tag_paths, int tag_count, char const *out_path,
+	unsigned long long *bytes_fetched_out, char *error, int error_size)
+{
+	struct map map;
+	uint8_t header[0x800];
+	uint32_t tag_data_offset, tag_data_size;
+	uint32_t index_va, tag_base_va, index_tag_count, i;
+	uint8_t *tag_data = NULL;
+	FILE *of = NULL;
+	char part[PATH_SIZE + 8];
+	int matched = 0;
+
+	if (bytes_fetched_out)
+		*bytes_fetched_out = 0;
+	if (!map_name || !out_path || expected_size < 0x800ULL || expected_size > 0x7FFFFFFFULL)
+	{
+		snprintf(error, (size_t)error_size, "invalid sparse fetch parameters");
+		return 0;
+	}
+	memset(&map, 0, sizeof(map));
+	snprintf(map.name, sizeof(map.name), "%s", map_name);
+	map.size = expected_size;
+
+	if (!fetch_exact_range(&map, 0, sizeof(header), header, error, error_size))
+		return 0;
+	if (bytes_fetched_out)
+		*bytes_fetched_out += sizeof(header);
+	if (read_u32_le(header + 0x00u) != 0x68656164u || read_u32_le(header + 0x04u) != 609u)
+	{
+		snprintf(error, (size_t)error_size, "not a Custom Edition v609 cache header");
+		return 0;
+	}
+	tag_data_offset = read_u32_le(header + 0x10u);
+	tag_data_size = read_u32_le(header + 0x14u);
+	if (tag_data_offset < sizeof(header) || tag_data_offset >= expected_size ||
+		tag_data_size < 0x28u || tag_data_size > 64u * 1024u * 1024u ||
+		(unsigned long long)tag_data_offset + tag_data_size > expected_size ||
+		sizeof(header) + (unsigned long long)tag_data_size > (expected_size * 60ULL) / 100ULL)
+	{
+		snprintf(error, (size_t)error_size, "tag data layout unsuitable for sparse fetch");
+		return 0;
+	}
+	tag_data = (uint8_t *)malloc(tag_data_size);
+	if (!tag_data)
+	{
+		snprintf(error, (size_t)error_size, "out of memory");
+		return 0;
+	}
+	if (!fetch_exact_range(&map, tag_data_offset, tag_data_size, tag_data, error, error_size))
+	{
+		free(tag_data);
+		return 0;
+	}
+	if (bytes_fetched_out)
+		*bytes_fetched_out += tag_data_size;
+
+	index_va = read_u32_le(tag_data + 0x00u);
+	index_tag_count = read_u32_le(tag_data + 0x0Cu);
+	if (index_va < 0x28u || index_tag_count > (tag_data_size - 0x28u) / 32u)
+	{
+		free(tag_data);
+		snprintf(error, (size_t)error_size, "corrupt CE tag index");
+		return 0;
+	}
+	tag_base_va = index_va - 0x28u;
+	if (tag_count > 0 && tag_paths)
+	{
+		for (i = 0; i < index_tag_count; i++)
+		{
+			uint8_t const *inst = tag_data + 0x28u + i * 32u;
+			uint32_t name_va = read_u32_le(inst + 0x10u);
+			if (name_va >= tag_base_va && name_va - tag_base_va < tag_data_size)
+			{
+				char const *nm = (char const *)(tag_data + (name_va - tag_base_va));
+				size_t rem = tag_data_size - (name_va - tag_base_va);
+				if (memchr(nm, 0, rem))
+				{
+					int k;
+					for (k = 0; k < tag_count; k++)
+					{
+						if (tag_paths[k] && path_equal_ci(nm, tag_paths[k]))
+							matched = 1;
+					}
+				}
+			}
+		}
+		if (!matched)
+		{
+			free(tag_data);
+			snprintf(error, (size_t)error_size, "requested tag not present in index");
+			return 0;
+		}
+	}
+
+	snprintf(part, sizeof(part), "%s.part", out_path);
+	of = fopen(part, "wb");
+	if (!of)
+	{
+		free(tag_data);
+		snprintf(error, (size_t)error_size, "could not create sparse output");
+		return 0;
+	}
+	if (!seek_u64(of, expected_size - 1ULL) || fputc(0, of) == EOF ||
+		!seek_u64(of, 0ULL) || fwrite(header, 1, sizeof(header), of) != sizeof(header) ||
+		!seek_u64(of, (unsigned long long)tag_data_offset) || fwrite(tag_data, 1, tag_data_size, of) != tag_data_size)
+	{
+		fclose(of);
+		remove(part);
+		free(tag_data);
+		snprintf(error, (size_t)error_size, "could not write sparse output");
+		return 0;
+	}
+	free(tag_data);
+	if (fclose(of) != 0)
+	{
+		remove(part);
+		snprintf(error, (size_t)error_size, "could not flush sparse output");
+		return 0;
+	}
+	remove(out_path);
+	if (rename(part, out_path) != 0)
+	{
+		remove(part);
+		snprintf(error, (size_t)error_size, "could not rename sparse output");
+		return 0;
+	}
+	return 1;
 }

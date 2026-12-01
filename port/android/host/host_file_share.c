@@ -69,6 +69,9 @@ void platform_log(const char *format, ...);
 #endif
 #include "posix.h"
 #include "../../third_party/zlib/zlib_prefixed.h"
+#ifdef HOST_FILE_SHARE_ZSTD
+#include "port_zstd.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -128,6 +131,7 @@ enum {
 	FS_BACKOFF_BASE_MS = 500,
 	FS_BACKOFF_MAX_SHIFT = 6,
 	FS_CODEC_ZLIB = 1,
+	FS_CODEC_ZSTD = 2,
 	FS_ZLEVEL = 3,
 	FS_PATH = 1024,
 	FS_SOCKET_BUFFER = 4 << 20,
@@ -152,6 +156,7 @@ enum {
 	FS_FRAME_READY = 4,
 	FS_FRAME_KEEP_ALIVE = 5,
 	FS_FRAME_DATA_Z = 6,
+	FS_FRAME_DATA_ZSTD = 7,
 	/* (a Custom Edition map's: map_share.c's pieces, BLAKE2b's) */
 	FS_PIECE_BYTES = 256 * 1024,
 	/* (sixteen connections a transfer, four on the Switch, whose socket
@@ -866,6 +871,23 @@ static int fs_decode_data_frame(struct fs_channel const *channel, long frame_siz
 		*out_len = raw_len;
 		return 1;
 	}
+#ifdef HOST_FILE_SHARE_ZSTD
+	if (frame_size > FS_DATA_Z_HEADER && channel->plain[0] == FS_FRAME_DATA_ZSTD) {
+		uint32_t raw_len, comp_len;
+
+		if (!(channel->codec & FS_CODEC_ZSTD) || channel->plain[1] != FS_CODEC_ZSTD ||
+			get16(channel->plain + 2) != expected_file ||
+			get32(channel->plain + 4) != expected_offset)
+			return 0;
+		raw_len = get32(channel->plain + 8);
+		comp_len = (uint32_t)(frame_size - FS_DATA_Z_HEADER);
+		if (!raw_len || raw_len > max_dst || !comp_len || comp_len >= raw_len ||
+			!port_zstd_decompress_exact(dst, (size_t)raw_len, channel->plain + FS_DATA_Z_HEADER, (size_t)comp_len))
+			return 0;
+		*out_len = raw_len;
+		return 1;
+	}
+#endif
 	return 0;
 }
 
@@ -976,9 +998,13 @@ static void *host_connection_main(void *parameter)
 		if (!suite)
 			reply[6] = FS_RESULT_NO_SUITE;
 		reply[5] = (unsigned char)suite;
-		if (suite && (hello[6] & FS_CODEC_ZLIB)) {
-			channel.codec = FS_CODEC_ZLIB;
-			reply[7] = FS_CODEC_ZLIB;
+		if (suite) {
+			unsigned char offered = FS_CODEC_ZLIB;
+#ifdef HOST_FILE_SHARE_ZSTD
+			offered |= FS_CODEC_ZSTD;
+#endif
+			channel.codec = (uint8_t)(hello[6] & offered);
+			reply[7] = channel.codec;
 		}
 	}
 	fs_x25519_keypair(secret, reply + 8);
@@ -1096,24 +1122,44 @@ static void *host_connection_main(void *parameter)
 				file_offset = want->offset;
 			}
 			{
-				uint32_t max_chunk = (channel.codec & FS_CODEC_ZLIB) ?
+				uint32_t max_chunk = (channel.codec & (FS_CODEC_ZLIB | FS_CODEC_ZSTD)) ?
 					(FS_RECORD - FS_DATA_Z_HEADER) : (FS_RECORD - FS_DATA_HEADER);
 				uint32_t comp_len = 0;
 				size_t frame_len = 0;
 
 				chunk = want->length < max_chunk ? want->length : max_chunk;
-				if ((channel.codec & FS_CODEC_ZLIB) && chunk >= 64) {
+				if ((channel.codec & (FS_CODEC_ZLIB | FS_CODEC_ZSTD)) && chunk >= 64) {
+					unsigned char comp_frame = 0;
+					unsigned char comp_codec = 0;
+
 					if (!raw_buf)
 						raw_buf = malloc(FS_RECORD);
 					if (!raw_buf || fread(raw_buf, 1, chunk, file) != chunk) {
 						fs_log("file share: %s ended early", path);
 						goto done;
 					}
-					comp_len = fs_compress_chunk(&deflate_strm, &deflate_ready, raw_buf, chunk,
-						channel.plain + FS_DATA_Z_HEADER, chunk - 1);
+#ifdef HOST_FILE_SHARE_ZSTD
+					if (channel.codec & FS_CODEC_ZSTD) {
+						size_t zlen = port_zstd_compress(channel.plain + FS_DATA_Z_HEADER,
+							(size_t)(chunk - 1), raw_buf, (size_t)chunk, FS_ZLEVEL);
+						if (zlen > 0 && zlen < (size_t)chunk) {
+							comp_len = (uint32_t)zlen;
+							comp_frame = FS_FRAME_DATA_ZSTD;
+							comp_codec = FS_CODEC_ZSTD;
+						}
+					}
+#endif
+					if (!comp_len && (channel.codec & FS_CODEC_ZLIB)) {
+						comp_len = fs_compress_chunk(&deflate_strm, &deflate_ready, raw_buf, chunk,
+							channel.plain + FS_DATA_Z_HEADER, chunk - 1);
+						if (comp_len > 0 && comp_len < chunk) {
+							comp_frame = FS_FRAME_DATA_Z;
+							comp_codec = FS_CODEC_ZLIB;
+						}
+					}
 					if (comp_len > 0 && comp_len < chunk) {
-						channel.plain[0] = FS_FRAME_DATA_Z;
-						channel.plain[1] = FS_CODEC_ZLIB;
+						channel.plain[0] = comp_frame;
+						channel.plain[1] = comp_codec;
 						put16(channel.plain + 2, want->file);
 						put32(channel.plain + 4, want->offset);
 						put32(channel.plain + 8, chunk);
@@ -1573,6 +1619,9 @@ static int joiner_attempt(struct fs_channel *channel, uint32_t address, unsigned
 	hello[4] = FS_VERSION;
 	hello[5] = (unsigned char)fs_suites_here();
 	hello[6] = FS_CODEC_ZLIB;
+#ifdef HOST_FILE_SHARE_ZSTD
+	hello[6] |= FS_CODEC_ZSTD;
+#endif
 	hello[7] = 0;
 	put32(hello + 8, session);
 	fs_x25519_keypair(secret, hello + 12);
@@ -1588,7 +1637,13 @@ static int joiner_attempt(struct fs_channel *channel, uint32_t address, unsigned
 	if ((reply[5] != FS_SUITE_AES256_GCM && reply[5] != FS_SUITE_CHACHA20_POLY1305) ||
 		!fs_channel_keys(channel, 1, reply[5], secret, reply + 8, token, hello, reply))
 		goto done;
-	channel->codec = (uint8_t)(reply[7] & FS_CODEC_ZLIB);
+	{
+		uint8_t allowed = FS_CODEC_ZLIB;
+#ifdef HOST_FILE_SHARE_ZSTD
+		allowed |= FS_CODEC_ZSTD;
+#endif
+		channel->codec = (uint8_t)(reply[7] & allowed);
+	}
 	/* (what is wanted at once, before the READY) */
 	if (wants_size) {
 		memcpy(channel->plain, wants, wants_size);

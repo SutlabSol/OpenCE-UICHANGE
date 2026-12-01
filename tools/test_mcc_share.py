@@ -48,6 +48,11 @@ def compile_zlib(work):
                              capture_output=True, text=True)
         assert res.returncode == 0, res.stderr
         objs.append(obj)
+    zstd_obj = work / "port_zstd.o"
+    zres = subprocess.run([clang, *flags, "-std=gnu11", "-w", "-c", str(ROOT / "port/linux/src/port_zstd.c"),
+                           "-o", str(zstd_obj)], capture_output=True, text=True)
+    assert zres.returncode == 0, zres.stderr
+    objs.append(zstd_obj)
     return objs
 
 
@@ -122,7 +127,7 @@ def test_share(share_tool, tmp_path, case):
     # zip-bomb and unnegotiated compressed chunk defenses must catch faults
     ("if (rc!=Z_STREAM_END || strm.avail_in!=0 || strm.total_out!=expected) {",
      "if (0 && (rc!=Z_STREAM_END || strm.avail_in!=0 || strm.total_out!=expected)) {", "compress_zip_bomb"),
-    ("if (!share_compress_enabled(share) || !(share->peer_codecs & MCC_SHARE_CODEC_ZLIB) ||",
+    ("if (!share_compress_enabled(share) ||\n        !(share->peer_codecs & (MCC_SHARE_CODEC_ZLIB | MCC_SHARE_CAP_ZSTD)) ||",
      "if (0 ||", "compress_hostile"),
 ])
 def test_negative_controls(tmp_path, before, after, case):

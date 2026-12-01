@@ -21,8 +21,10 @@
 #define MCC_SHARE_ZLEVEL 3
 #define MCC_SHARE_ZWINDOW 4
 #define MCC_SHARE_CODEC_ZLIB 0x01u
+#define MCC_SHARE_CAP_ZSTD 0x02u
 #define MCC_SHARE_ZFLAG_COMPRESSED 0x01u
 #define MCC_SHARE_ZFLAG_FINAL 0x02u
+#define MCC_SHARE_ZFLAG_ZSTD 0x04u
 #define MCC_SHARE_CAPS_WAIT_MS 500u
 #define MCC_SHARE_WINDOW 16
 /* The joiner's chunk requests in flight: every host queues MCC_SHARE_WINDOW * 2

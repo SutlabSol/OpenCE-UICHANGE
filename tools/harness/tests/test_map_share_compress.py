@@ -48,7 +48,7 @@ def generated(fault=None, faulty_function=None):
     config += "#define MAP_SHARE_BLOCK_BYTES %d\n" % constant(header, "MAP_SHARE_BLOCK_BYTES")
     config += enum_with(source, "_frame_hello") + "\n"
     config += enum_with(source, "_fs_source_off") + "\n"
-    config += "#define MAP_SHARE_CODEC_ZLIB 1UL\n#define MAP_SHARE_ZLEVEL 3\n"
+    config += "#define MAP_SHARE_CODEC_ZLIB 1UL\n#define MAP_SHARE_CODEC_ZSTD 2UL\n#define MAP_SHARE_ZLEVEL 3\n"
     structs = ""
     for name in ("download_file", "source", "download", "request", "serving", "connection", "fs_source",
                  "map_share_globals"):
