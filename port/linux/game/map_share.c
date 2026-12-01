@@ -87,7 +87,9 @@ a part file to open) it leaves for that thread.
 #include "../src/p2p.h"
 #include "../src/map_archive.h"
 #include "../src/posix.h"
-#if defined(HALO_ANDROID) || defined(HALO_PS5)
+#if defined(HALO_ANDROID) || defined(HALO_PS5) || \
+    (!defined(HALO_WEB) && !defined(HALO_SWITCH) && \
+     (defined(_WIN32) || defined(__linux__)))
 /* the host's file connection (port/android/host/host_file_share.c; its calls
 are host_imports.list's): the host one of the swarm's sources, encrypted, its
 pieces checked on the host's threads */

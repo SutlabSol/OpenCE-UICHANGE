@@ -43,27 +43,44 @@
  * forged host it fails before any file is touched, and the old way is taken)
  * The host sends what was wanted in the order asked, paced at the guest's
  * limit (the upload's cap). */
-#ifndef HOST_FILE_SHARE_TEST
-#include "host.h"
-#define fs_log(...) host_logf(HOST_LOG_INFO, __VA_ARGS__)
-/* (the guest's addresses are this process's, below 4 GB) */
-#define GUEST_TEXT(address) ((char const *)(uintptr_t)(address))
-#define GUEST_BYTES(address) ((unsigned char *)(uintptr_t)(address))
-#else
+#if defined(HOST_FILE_SHARE_TEST)
 #define fs_log(...) (fprintf(stderr, __VA_ARGS__), fputc('\n', stderr))
 /* (the test's own "guest addresses": tools/tests/host_file_share_driver.c) */
 void *host_file_share_test_pointer(unsigned int address);
 #define GUEST_TEXT(address) ((char const *)host_file_share_test_pointer(address))
 #define GUEST_BYTES(address) ((unsigned char *)host_file_share_test_pointer(address))
+#elif defined(HOST_FILE_SHARE_NATIVE)
+void platform_log(const char *format, ...);
+#define fs_log(...) platform_log(__VA_ARGS__)
+/* (native PC host/guest share one address space) */
+#define GUEST_TEXT(address) ((char const *)(uintptr_t)(address))
+#define GUEST_BYTES(address) ((unsigned char *)(uintptr_t)(address))
+#else
+#include "host.h"
+#define fs_log(...) host_logf(HOST_LOG_INFO, __VA_ARGS__)
+/* (the guest's addresses are this process's, below 4 GB) */
+#define GUEST_TEXT(address) ((char const *)(uintptr_t)(address))
+#define GUEST_BYTES(address) ((unsigned char *)(uintptr_t)(address))
 #endif
 #include "host_file_share.h"
 #include "host_file_share_crypto.h"
+#if !defined(HOST_FILE_SHARE_NATIVE) || defined(HOST_FILE_SHARE_TEST)
 #include "host_mcc_hash.h"
+#endif
 #include "posix.h"
 #include "../../third_party/zlib/zlib_prefixed.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef _WIN32
+#ifndef O_BINARY
+#define O_BINARY _O_BINARY
+#endif
+#else
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1636,7 +1653,7 @@ static int fetch_write(char const **why)
 		int found = -1, i;
 
 		if (!fetch.file) {
-			int descriptor = open(wanted->path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+			int descriptor = open(wanted->path, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, 0644);
 
 			if (descriptor < 0 || !(fetch.file = fdopen(descriptor, "wb"))) {
 				if (descriptor >= 0)

@@ -16,11 +16,15 @@
  * 950 MB/s on a little core, 2.6 GB/s on the big one, against 230 to 390 MB/s
  * for ChaCha20-Poly1305. Checked against Python's cryptography
  * (tools/test_host_file_share.py). */
-#ifndef HOST_FILE_SHARE_TEST
+#if !defined(HOST_FILE_SHARE_TEST) && !defined(HOST_FILE_SHARE_NATIVE)
 #include "host.h"
 #endif
 #include "host_file_share_crypto.h"
+#if defined(HOST_FILE_SHARE_NATIVE) && !defined(HOST_FILE_SHARE_TEST)
+/* host_file_share_crypto.h supplies host_sha256 backed by mcc_sha256 */
+#else
 #include "host_mcc_hash.h"
+#endif
 #include "posix.h"
 #include "monocypher.h"
 
@@ -32,7 +36,7 @@
 #if defined(__ANDROID__) || defined(__linux__)
 #include <sys/auxv.h>
 #endif
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #include <immintrin.h>
 #endif
@@ -268,7 +272,7 @@ FS_HW_TARGET static void arm_gcm(struct fs_aead const *aead, unsigned char const
 
 /* ---------- x86-64 */
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__i386__)
 #define FS_HW_TARGET __attribute__((target("aes,pclmul,sse4.1,ssse3"), unused))
 
 FS_HW_TARGET static inline __m128i x86_block(__m128i const rk[15], __m128i s)
@@ -419,7 +423,7 @@ FS_HW_TARGET static void x86_gcm(struct fs_aead const *aead, unsigned char const
 
 /* ---------- which */
 
-static pthread_once_t aes_once = PTHREAD_ONCE_INIT;
+static volatile int aes_init_state;
 static int aes_fast;
 static char const *aes_kind = "none (ChaCha20-Poly1305)";
 
@@ -440,7 +444,7 @@ static void aes_check(void)
 		aes_fast = 1;
 		aes_kind = "ARMv8 AES and PMULL";
 	}
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
 	unsigned int a, b, c, d;
 
 	if (__get_cpuid(1, &a, &b, &c, &d) && (c & (1u << 25)) && (c & (1u << 1)) && (c & (1u << 9)) &&
@@ -451,15 +455,29 @@ static void aes_check(void)
 #endif
 }
 
+static void aes_ensure_init(void)
+{
+	if (aes_init_state != 2) {
+		if (__sync_bool_compare_and_swap(&aes_init_state, 0, 1)) {
+			aes_check();
+			__sync_synchronize();
+			aes_init_state = 2;
+		} else {
+			while (aes_init_state != 2) {
+			}
+		}
+	}
+}
+
 int fs_crypto_aes_fast(void)
 {
-	pthread_once(&aes_once, aes_check);
+	aes_ensure_init();
 	return aes_fast;
 }
 
 char const *fs_crypto_aes_kind(void)
 {
-	pthread_once(&aes_once, aes_check);
+	aes_ensure_init();
 	return aes_kind;
 }
 
@@ -479,7 +497,7 @@ int fs_aead_init(struct fs_aead *aead, int suite, unsigned char const key[32])
 	aes256_expand(key, aead->round_keys);
 #if defined(__aarch64__)
 	arm_init(aead);
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
 	x86_init(aead);
 #endif
 	return 1;
@@ -498,7 +516,7 @@ void fs_aead_seal(struct fs_aead const *aead, unsigned char const nonce[12], uns
 	}
 #if defined(__aarch64__)
 	arm_gcm(aead, nonce, additional, additional_size, in, size, out, tag, 0);
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
 	x86_gcm(aead, nonce, additional, additional_size, in, size, out, tag, 0);
 #else
 	(void)nonce; (void)additional; (void)additional_size; (void)in; (void)size; (void)out;
@@ -522,7 +540,7 @@ int fs_aead_open(struct fs_aead const *aead, unsigned char const nonce[12], unsi
 	}
 #if defined(__aarch64__)
 	arm_gcm(aead, nonce, additional, additional_size, in, size, out, expected, 1);
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__i386__)
 	x86_gcm(aead, nonce, additional, additional_size, in, size, out, expected, 1);
 #else
 	(void)nonce; (void)additional; (void)additional_size; (void)in; (void)size; (void)out;
@@ -531,6 +549,33 @@ int fs_aead_open(struct fs_aead const *aead, unsigned char const nonce[12], unsi
 	good = fs_equal(expected, tag, 16);
 	return good;
 }
+
+#if defined(HOST_FILE_SHARE_NATIVE) && !defined(HOST_FILE_SHARE_TEST)
+void host_sha256_begin(struct host_sha256 *sha)
+{
+	mcc_sha256_begin(&sha->mcc);
+}
+
+void host_sha256_add(struct host_sha256 *sha, void const *data, size_t size)
+{
+	unsigned char const *at = data;
+
+	while (size) {
+		int step = size > 0x40000000u ? 0x40000000 : (int)size;
+
+		mcc_sha256_add(&sha->mcc, at, step);
+		at += step;
+		size -= (size_t)step;
+	}
+}
+
+void host_sha256_end(struct host_sha256 const *sha, unsigned char digest[32])
+{
+	struct mcc_sha256 copy = sha->mcc;
+
+	mcc_sha256_end(&copy, digest);
+}
+#endif
 
 void fs_aead_wipe(struct fs_aead *aead)
 {

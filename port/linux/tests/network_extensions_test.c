@@ -153,6 +153,12 @@ void mcc_share_file_share_data(long machine_index, void const *payload, long siz
 	memcpy(data_bytes, payload, (size_t)(size < 64 ? size : 64));
 }
 
+boolean network_delta_host_holds(long machine_index)
+{
+	(void)machine_index;
+	return FALSE;
+}
+
 static void host_reset(void)
 {
 	memset(&host, 0, sizeof(host));

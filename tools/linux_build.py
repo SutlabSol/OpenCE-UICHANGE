@@ -735,6 +735,20 @@ def generate_linux_build(n: Writer, sln: Any) -> None:
         # (port/third_party/monocypher; p2p_crypto.c)
         for name in ("monocypher.c", "monocypher-ed25519.c"):
             add_object(MONOCYPHER_DIR / name, " ".join([abi, "-std=gnu11", "-w"]))
+        # direct-TCP encrypted file-share host (host_file_share.c)
+        android_host_dir = Path("port/android/host")
+        host_fs_cflags = " ".join([
+            posix_cflags,
+            "-DHOST_FILE_SHARE_NATIVE=1",
+            f"-I{android_host_dir}",
+            f"-I{MONOCYPHER_DIR}",
+            f"-I{ZLIB_DIR}",
+            f"-I{Path(config['game_sources'])}",
+            *ZLIB_DEFINES,
+            "-w",
+        ])
+        for name in ("host_file_share.c", "host_file_share_crypto.c"):
+            add_object(android_host_dir / name, host_fs_cflags, posix=True)
         # the port's zlib
         for name in ZLIB_SOURCES:
             add_object(ZLIB_DIR / name, " ".join([abi, "-std=gnu11", *ZLIB_DEFINES, "-w"]))

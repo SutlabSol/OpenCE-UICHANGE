@@ -71,6 +71,7 @@ MBEDTLS_DIR = Path("port/third_party/mbedtls")
 # the port's zlib (port/third_party/zlib/zlib_prefixed.h), which inflates and
 # deflates maps, PNGs, updates, tag stores, and compressed network transfers
 ZLIB_DIR = Path("port/third_party/zlib")
+ANDROID_HOST_DIR = Path("port/android/host")
 ZLIB_SOURCES = ("adler32.c", "crc32.c", "deflate.c", "inffast.c", "inflate.c", "inftrees.c", "trees.c", "uncompr.c", "zutil.c")
 # (its names prefixed, and the one Z_PREFIX leaves, its error messages, which
 # the game's zlib names the same)
@@ -578,6 +579,19 @@ def generate_windows_build(n: Writer, sln: Any) -> None:
         # (port/third_party/monocypher; p2p_crypto.c)
         for name in ("monocypher.c", "monocypher-ed25519.c"):
             add_object(MONOCYPHER_DIR / name, " ".join([abi, "-std=gnu11", "-w"]))
+        # direct-TCP encrypted file-share host (host_file_share.c)
+        host_fs_cflags = " ".join([
+            win32_cflags,
+            "-DHOST_FILE_SHARE_NATIVE=1",
+            f"-I{ANDROID_HOST_DIR}",
+            f"-I{MONOCYPHER_DIR}",
+            f"-I{ZLIB_DIR}",
+            f"-I{Path(linux_config['game_sources'])}",
+            *ZLIB_DEFINES,
+            "-w",
+        ])
+        for name in ("host_file_share.c", "host_file_share_crypto.c"):
+            add_object(ANDROID_HOST_DIR / name, host_fs_cflags)
         # the port's zlib
         for name in ZLIB_SOURCES:
             add_object(ZLIB_DIR / name, " ".join([abi, "-std=gnu11", *ZLIB_DEFINES, "-w"]))

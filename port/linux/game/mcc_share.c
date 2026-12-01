@@ -35,7 +35,9 @@
 #include "../src/steam_downloads.h"
 #include "network_extensions.h"
 #include "../src/p2p.h"
-#if defined(HALO_ANDROID) || defined(HALO_PS5)
+#if defined(HALO_ANDROID) || defined(HALO_PS5) || \
+    (!defined(HALO_WEB) && !defined(HALO_SWITCH) && \
+     (defined(_WIN32) || defined(__linux__)))
 /* the host's file connection (its calls are host_imports.list's) */
 #include "../../android/host/host_file_share.h"
 #define MCC_SHARE_HOST_ADDRESS(pointer) ((unsigned int)(uintptr_t)(pointer))
@@ -331,7 +333,9 @@ game's connection otherwise, and whenever that connection cannot be made */
 unsigned long network_game_server_machine_address(long machine_index);
 static uint32_t mcc_share_upload_limit(void *user);
 
-#if defined(HALO_ANDROID) || defined(HALO_PS5)
+#if defined(HALO_ANDROID) || defined(HALO_PS5) || \
+    (!defined(HALO_WEB) && !defined(HALO_SWITCH) && \
+     (defined(_WIN32) || defined(__linux__)))
 /* the file connection's port (p2p.h's, which the internet play tunnel carries
 with map sharing's settings) */
 #define MCC_SHARE_FILE_PORT P2P_FILE_SHARE_PORT
@@ -693,7 +697,9 @@ static uint32_t mcc_share_upload_limit(
 	uint32_t limit = (uint32_t)PIN(kilobytes, 16, 256000) * 1024;
 
 	(void)user;
-#if defined(HALO_ANDROID) || defined(HALO_PS5)
+#if defined(HALO_ANDROID) || defined(HALO_PS5) || \
+    (!defined(HALO_WEB) && !defined(HALO_SWITCH) && \
+     (defined(_WIN32) || defined(__linux__)))
 	/* (host_file_share.c's allowance: the line less the game's in a game) */
 	{
 		uint32_t allowance = host_fs_allowance();
@@ -1396,7 +1402,9 @@ void mcc_share_game_update(
 		env.upload_limit = mcc_share_upload_limit;
         env.host_finished = mcc_share_host_finished;
         env.host_refused = mcc_share_host_refused;
-#if defined(HALO_ANDROID) || defined(HALO_PS5)
+#if defined(HALO_ANDROID) || defined(HALO_PS5) || \
+    (!defined(HALO_WEB) && !defined(HALO_SWITCH) && \
+     (defined(_WIN32) || defined(__linux__)))
         env.transfer_elsewhere = mcc_share_fs_elsewhere;
 #endif
 #if defined(HALO_ANDROID) || defined(HALO_PS5)

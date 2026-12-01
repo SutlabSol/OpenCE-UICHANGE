@@ -19,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "port/android/host"
 SRC = ROOT / "port/linux/src"
 MONOCYPHER = ROOT / "port/third_party/monocypher"
+ZLIB = ROOT / "port/third_party/zlib"
+ZLIB_SOURCES = ("adler32.c", "crc32.c", "deflate.c", "inffast.c", "inflate.c", "inftrees.c", "trees.c",
+                "uncompr.c", "zutil.c")
+ZLIB_DEFINES = ("-DZ_PREFIX", "-Dz_errmsg=z_port_errmsg")
 COMMON = [HOST / "host_file_share_crypto.c", HOST / "host_mcc_hash.c", MONOCYPHER / "monocypher.c"]
 
 
@@ -27,9 +31,17 @@ def build(work, name, sources, *defines):
     if not compiler:
         pytest.skip("no C compiler")
     exe = work / name
+    zlib_objs = []
+    for zname in ZLIB_SOURCES:
+        zobj = work / f"zlib_{zname}.o"
+        zres = subprocess.run([compiler, "-O2", "-std=gnu11", "-w", *ZLIB_DEFINES, "-c",
+                               str(ZLIB / zname), "-o", str(zobj)], capture_output=True, text=True)
+        assert zres.returncode == 0, zres.stderr
+        zlib_objs.append(str(zobj))
     result = subprocess.run([compiler, "-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE",
-                             "-DHOST_FILE_SHARE_TEST", "-DHOST_MCC_HASH_TEST", *defines,
-                             f"-I{HOST}", f"-I{SRC}", f"-I{MONOCYPHER}", *map(str, sources), "-lpthread",
+                             "-DHOST_FILE_SHARE_TEST", "-DHOST_MCC_HASH_TEST", *ZLIB_DEFINES, *defines,
+                             f"-I{HOST}", f"-I{SRC}", f"-I{MONOCYPHER}", f"-I{ZLIB}",
+                             *map(str, sources), *zlib_objs, "-lpthread",
                              "-o", str(exe)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     return exe

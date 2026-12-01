@@ -43,6 +43,15 @@ void fs_aead_wipe(struct fs_aead *aead);
 void fs_hmac_sha256(unsigned char const *key, size_t key_size, unsigned char const *a, size_t a_size,
 	unsigned char const *b, size_t b_size, unsigned char out[32]);
 void fs_sha256(unsigned char const *data, size_t size, unsigned char out[32]);
+#if defined(HOST_FILE_SHARE_NATIVE) && !defined(HOST_FILE_SHARE_TEST)
+#include "mcc_sha256.h"
+struct host_sha256 {
+	struct mcc_sha256 mcc;
+};
+void host_sha256_begin(struct host_sha256 *sha);
+void host_sha256_add(struct host_sha256 *sha, void const *data, size_t size);
+void host_sha256_end(struct host_sha256 const *sha, unsigned char digest[32]);
+#endif
 /* BLAKE2b's 32-byte hash (Monocypher's): a Custom Edition map's pieces'
  * (port/linux/game/map_share_files.c) */
 void fs_blake2b_256(void const *data, size_t size, unsigned char out[32]);
